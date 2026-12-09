@@ -1,0 +1,27 @@
+{
+  "sourceLanguage" : "en",
+  "strings" : {
+    "NSLocalNetworkUsageDescription" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "LumaCast uses the local network to find your TV and stream video from your Mac." } },
+        "ru" : { "stringUnit" : { "state" : "translated", "value" : "LumaCast использует локальную сеть для поиска телевизора и передачи видео с Mac." } }
+      }
+    },
+    "Video" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Video" } },
+        "ru" : { "stringUnit" : { "state" : "translated", "value" : "Видео" } }
+      }
+    },
+    "Video file" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Video file" } },
+        "ru" : { "stringUnit" : { "state" : "translated", "value" : "Видеофайл" } }
+      }
+    }
+  },
+  "version" : "1.0"
+}

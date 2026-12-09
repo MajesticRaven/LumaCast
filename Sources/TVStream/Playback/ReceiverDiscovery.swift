@@ -1,0 +1,136 @@
+import Foundation
+
+extension PlayerStore {
+    func setDevicePickerVisible(_ visible: Bool) {
+        guard visible != devicePickerVisible else { return }
+        devicePickerVisible = visible
+        nextDiscovery?.cancel()
+        nextDiscovery = nil
+        if visible {
+            cancelNextEpisode()
+            refreshDevices(pickerOnly: true)
+        } else if pickerOwnsDiscovery {
+            discovery?.cancel()
+            discovery = nil
+            pickerOwnsDiscovery = false
+            discovering = false
+        }
+    }
+
+    func refreshDevices() { refreshDevices(pickerOnly: false) }
+
+    private func refreshDevices(pickerOnly: Bool) {
+        guard !shuttingDown else { return }
+        if discovering {
+            // A launch or explicit refresh can join a picker-initiated scan.
+            if !pickerOnly { pickerOwnsDiscovery = false }
+            return
+        }
+        pickerOwnsDiscovery = pickerOnly
+        nextDiscovery?.cancel()
+        discovering = true
+        discovery = Task { [self] in
+            guard !Task.isCancelled else { return }
+            do {
+                let originalSelection = lastDeviceID
+                var found = try await findReceivers()
+                guard !Task.isCancelled else { return }
+                if originalSelection != lastDeviceID, let device, !found.contains(where: { $0.id == device.id }) {
+                    found.append(device)
+                }
+                found.sort { ($0.name, $0.id) < ($1.name, $1.id) }
+                if devices != found { devices = found }
+                if found.isEmpty && device == nil && (phase == .idle || phase == .awaitingDevice) {
+                    message = L10n.text("No TVs found. Check that your Mac and TV are on the same network and LumaCast has local network access.")
+                } else if !found.isEmpty && phase == .idle && device == nil {
+                    message = ""
+                }
+            } catch {
+                if !Task.isCancelled && device == nil && phase == .idle {
+                    message = Self.failureMessage(error, fallback: L10n.text("Couldn’t find a TV. Check your network connection."))
+                }
+            }
+            guard !Task.isCancelled, !shuttingDown else { return }
+            discovery = nil
+            pickerOwnsDiscovery = false
+            discovering = false
+            // An open picker keeps finding receivers that are switched on later.
+            // Playback and reconnect have their own receiver-specific checks.
+            guard devicePickerVisible else { return }
+            nextDiscovery = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 15_000_000_000)
+                if !Task.isCancelled { self?.refreshDevices(pickerOnly: true) }
+            }
+        }
+    }
+
+    private func foundReceiver(_ receiver: RendererDevice) {
+        guard !Task.isCancelled, !shuttingDown else { return }
+        if !devices.contains(receiver) {
+            devices = (devices.filter { $0.id != receiver.id } + [receiver]).sorted { ($0.name, $0.id) < ($1.name, $1.id) }
+        }
+        if phase == .idle, device == nil { message = "" }
+        guard receiver.id == (device?.id ?? lastDeviceID), phase != .awaitingDevice, receiver != device else { return }
+        device = receiver
+        fetchCapabilities(for: receiver)
+        if lastDeviceLocation != receiver.location {
+            lastDeviceLocation = receiver.location
+            scheduleSave()
+        }
+    }
+
+    func addDevice(at descriptionURL: URL) async throws -> RendererDevice {
+        let found = try await UPnP.device(at: descriptionURL)
+        guard !shuttingDown, !Task.isCancelled else { throw CancellationError() }
+        if let i = devices.firstIndex(where: { $0.id == found.id }) { devices[i] = found }
+        else { devices.append(found) }
+        return found
+    }
+
+    func selectDevice(_ target: RendererDevice) {
+        guard !shuttingDown else { return }
+        if device?.id != target.id { endSession(clearID: false) }
+        device = target
+        lastDeviceID = target.id
+        lastDeviceLocation = target.location
+        if phase == .awaitingDevice || phase == .idle || (phase == .paused && hosted == nil) {
+            phase = currentID == nil ? .idle : .paused
+            message = ""
+        }
+        fetchCapabilities(for: target)
+        scheduleSave()
+    }
+
+    private func fetchCapabilities(for target: RendererDevice) {
+        capabilitiesRequest?.cancel()
+        guard protocolLists[target.id] == nil else { return }
+        capabilitiesRequest = Task { [weak self] in
+            guard let sink = try? await UPnP.protocols(target), !Task.isCancelled else { return }
+            self?.protocolLists[target.id] = sink
+        }
+    }
+
+    private func verifyRemembered(_ id: String?, at location: SSDPLocation?) async -> RendererDevice? {
+        guard let id, let location, let verified = try? await UPnP.device(at: location), verified.id == id,
+              !Task.isCancelled, lastDeviceID == id, lastDeviceLocation == location else { return nil }
+        foundReceiver(verified)
+        return verified
+    }
+
+    private func findReceivers() async throws -> [RendererDevice] {
+        // A remembered address is useful even when multicast is delayed or unavailable.
+        async let remembered = verifyRemembered(lastDeviceID, at: lastDeviceLocation)
+        var found: [RendererDevice] = []
+        var discoveryError: Error?
+        do { found = try await UPnP.discover { [weak self] device in await self?.foundReceiver(device) } }
+        catch { discoveryError = error }
+        try Task.checkCancellation()
+        if let verified = await remembered, verified.id == lastDeviceID,
+           !found.contains(where: { $0.id == verified.id }) {
+            found.append(verified)
+        }
+        try Task.checkCancellation()
+        if found.isEmpty, let discoveryError { throw discoveryError }
+        return found
+    }
+}

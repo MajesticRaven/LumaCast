@@ -1,0 +1,31 @@
+# Build and distribution output
+/Prebuilt/
+/dist/
+/build/
+*.app
+*.app.zip
+*.dmg
+*.pkg
+*.xcarchive/
+*.xcresult/
+*.dSYM/
+*.dSYM.zip
+
+# SwiftPM and Xcode
+.build/
+.swiftpm/
+DerivedData/
+xcuserdata/
+*.xcuserstate
+com.apple.DeveloperTools/
+
+# Locally prepared FFmpeg tools
+/Vendor/MediaTools/
+
+# Local Git identity
+/.env
+
+# macOS and Python
+.DS_Store
+__pycache__/
+*.pyc
