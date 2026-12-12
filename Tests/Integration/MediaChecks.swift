@@ -495,17 +495,57 @@ struct MediaChecks {
         let cache = MediaProbeDiskCache(directory: cacheURL)
         await cache.storeDuration(previewDuration, revision: "original")
         let lightCache = MediaProbeDiskCache(directory: cacheURL)
-        guard await lightCache.readDuration("original") == previewDuration, await lightCache.read("original") == nil else {
+        guard await lightCache.readDuration("original") == previewDuration, await lightCache.readProbe("original") == nil else {
             throw Failed(reason: "Duration-only cache failed to reopen independently from full metadata")
         }
+        let header = Data("header".utf8)
+        await cache.storeDuration(previewDuration, revision: "original", header: header)
+        guard case .header(let bytes) = await lightCache.readProbe("original"), bytes == header else {
+            throw Failed(reason: "Could not upgrade an older duration entry")
+        }
         await cache.store(info, revision: "original")
-        await cache.storeDuration(999, revision: "original")
+        await cache.storeDuration(999, revision: "original", header: header)
         let reopened = MediaProbeDiskCache(directory: cacheURL)
-        let same = await reopened.read("original"), replacement = await reopened.read("changed")
-        guard same == info, await reopened.readDuration("original") == info.duration,
-              replacement == nil, await reopened.readDuration("changed") == nil else { throw Failed(reason: "Persistent probe revision mismatch") }
+        guard case .full(let same) = await reopened.readProbe("original"), same == info,
+              await reopened.readDuration("original") == info.duration,
+              await reopened.readProbe("changed") == nil, await reopened.readDuration("changed") == nil else {
+            throw Failed(reason: "Persistent probe revision mismatch")
+        }
+        let disk = MediaProbeDiskCache(directory: directory.appendingPathComponent("LumaCast/MediaInfo-v1"))
+        let copy = directory.appendingPathComponent("header-copy.mkv")
+        try FileManager.default.copyItem(at: file, to: copy)
+        let revision = try MediaTools.fileRevision(copy)
+        let tracks = try await MediaTools.readTrackLists(copy)
+        guard case .header(let raw) = await disk.readProbe(revision),
+              tracks.audio == info.audioTracks, tracks.subtitles == info.subtitleTracks,
+              await disk.readDuration(revision) == previewDuration else {
+            throw Failed(reason: "Track scan failed to persist the verified header and duration")
+        }
+        // A copy with its own inode starts outside the in-memory caches. A
+        // distinctive title makes a redundant probe observable in both paths.
+        let fresh = directory.appendingPathComponent("header-reuse.mkv")
+        try FileManager.default.copyItem(at: file, to: fresh)
+        let freshRevision = try MediaTools.fileRevision(fresh)
+        let marked = String(decoding: raw, as: UTF8.self).replacingOccurrences(of: "LostFilm", with: "Cached dub")
+        await disk.storeDuration(previewDuration, revision: freshRevision, header: Data(marked.utf8))
+        let cachedTracks = try await MediaTools.readTrackLists(fresh)
+        let upgraded = try await MediaTools.probe(fresh)
+        guard cachedTracks.audio.first?.title == "Cached dub", upgraded.audioTracks == cachedTracks.audio,
+              upgraded.subtitleTracks == info.subtitleTracks, upgraded.duration == info.duration,
+              case .full(let stored) = await disk.readProbe(freshRevision), stored == upgraded else {
+            throw Failed(reason: "The track list or full metadata did not reuse the disk header")
+        }
+        let damaged = directory.appendingPathComponent("invalid-header.mkv")
+        try FileManager.default.copyItem(at: file, to: damaged)
+        await disk.storeDuration(0, revision: try MediaTools.fileRevision(damaged), header: Data("{}".utf8))
+        guard try await MediaTools.probe(damaged) == info else { throw Failed(reason: "Bad cached header prevented a fresh probe") }
+        print("PASS track scans cache headers, full probes upgrade them and damaged headers fall back to ffprobe")
         let headers = RecentProbeHeaders()
         let maximumHeader = Data(repeating: 0, count: 64 * 1024)
+        await cache.storeDuration(12, revision: "too-large", header: maximumHeader)
+        guard await cache.readDuration("too-large") == 12, await cache.readProbe("too-large") == nil else {
+            throw Failed(reason: "Oversized disk header did not fall back to a duration-only entry")
+        }
         for number in 0...32 { await headers.store(maximumHeader, revision: String(number)) }
         await headers.store(maximumHeader + Data([1]), revision: "oversize")
         guard await headers.read("0") == nil, await headers.read("1") == maximumHeader,

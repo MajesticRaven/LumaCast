@@ -1096,6 +1096,56 @@ final class FileServer {
         print("PASS per-episode subtitle policy, live/paused switching, original/Samsung modes, seek, recovery, cancellation and takeover")
     }
 
+    static func checkQueueUpdates(in root: URL) throws {
+        let url = root.appendingPathComponent("checkpoint-writes.json")
+        let store = PlayerStore(libraryURL: url)
+        defer { store.shutdown() }
+        let queue = PlayerStore.rootQueue
+        let rows = (0..<512).map { QueueItem(id: UUID(), url: root.appendingPathComponent("Row \($0).mp4"), info: nil, position: 0) }
+        store.queues[queue] = rows
+        for row in rows { store.folderForItem[row.id] = queue }
+        let first = rows[0].id
+        _ = store.index(first)
+        try expect(store.lastKnownRow.count == rows.count, "first lookup should index the queue in one pass")
+        store.move(from: IndexSet(integer: 0), to: rows.count)
+        guard let index = store.index(first) else { throw CheckError.failure("missing moved row") }
+        try expect(index.row == rows.count - 1 && store.lastKnownRow[rows[1].id] == 0, "stale row indexes after reordering")
+        var notifications = 0
+        let observation = store.objectWillChange.sink { notifications += 1 }
+        store[index].listDuration = 30
+        try expect(notifications == 1 && store.items.last?.listDuration == 30 && rows[0].listDuration == nil,
+                   "metadata must invalidate the view once and preserve independent snapshots")
+        observation.cancel()
+        store.currentID = first
+        store.resumeItems[queue] = first
+        store.persist()
+        store.record(12)
+        store.checkpointProgress()
+        store.persistence.finishWrites()
+        let checkpoint = url.appendingPathExtension("position")
+        let valid = try Data(contentsOf: checkpoint)
+        // Force rotation to fail, then enqueue a checkpoint before the main actor
+        // receives the asynchronous write error.
+        let backup = url.appendingPathExtension("backup")
+        let fm = FileManager.default
+        try fm.removeItem(at: backup)
+        try fm.createDirectory(at: backup, withIntermediateDirectories: false)
+        store.persist()
+        store.record(27)
+        store.checkpointProgress()
+        store.persistence.finishWrites()
+        let kept = try Data(contentsOf: checkpoint)
+        try expect(kept == valid, "failed manifest write overwrote a recoverable checkpoint")
+        try fm.removeItem(at: backup)
+        store.persist()
+        store.record(42)
+        store.checkpointProgress()
+        store.persistence.finishWrites()
+        let latest = try JSONSerialization.jsonObject(with: Data(contentsOf: checkpoint)) as? [String: Any]
+        try expect(latest?["seconds"] as? Double == 42, "checkpoints did not resume after successful save")
+        print("PASS indexed queue updates, snapshot isolation and durable checkpoints across failed saves")
+    }
+
     static func checkPendingQueueEdits(in root: URL) async throws {
         let store = PlayerStore(libraryURL: root.appendingPathComponent("pending-edits.json"))
         defer { store.shutdown(); MediaTools.delaySubtitlePreparation = false }
@@ -1271,6 +1321,7 @@ final class FileServer {
         let state = root.appendingPathComponent("queue.json")
         try FileManager.default.createDirectory(at: videos, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
+        try checkQueueUpdates(in: root)
         for name in ["S1E10.mp4","S1E2.mp4","S1E1.mp4"] { try Data([0]).write(to: videos.appendingPathComponent(name)) }
         let store = PlayerStore(libraryURL: state)
         store.add([videos]); try await until("folder import") { store.items.count == 3 }

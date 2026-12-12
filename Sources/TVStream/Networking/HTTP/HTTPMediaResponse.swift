@@ -36,6 +36,7 @@ struct HTTPMediaResponse {
     var bodyLength: Int64 = 0
     var permitsConnectionReuse = false
     var requestedTime: MediaTimeRange?
+    var timeRequest: (fromBeginning: Bool, includesBytes: Bool)?
 
     private static func empty(_ status: String, extra: [String] = []) -> Self {
         Self(status: status, fields: extra + ["Content-Length: 0"])
@@ -52,7 +53,7 @@ struct HTTPMediaResponse {
         guard method == "GET" || method == "HEAD" else {
             return empty("405 Method Not Allowed", extra: ["Allow: GET, HEAD"])
         }
-        guard request[1].split(separator: "?", maxSplits: 1).first.map(String.init) == movie.path else {
+        guard request[1].prefix(while: { $0 != "?" }) == movie.path else {
             return empty("404 Not Found")
         }
         var fields: [String: String] = [:]
@@ -63,9 +64,11 @@ struct HTTPMediaResponse {
             if let existing = fields[key] { fields[key] = existing + "," + value }
             else { fields[key] = value }
         }
-        let validators = (fields["if-none-match"] ?? "").components(separatedBy: ",").map { $0.trimmingCharacters(in: .whitespaces) }
-        if validators.contains(movie.etag) || validators.contains("W/" + movie.etag) || validators.contains("*") {
-            return Self(status: "304 Not Modified", fields: ["ETag: \(movie.etag)"])
+        if let match = fields["if-none-match"] {
+            let validators = match.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+            if validators.contains(movie.etag) || validators.contains("W/" + movie.etag) || validators.contains("*") {
+                return Self(status: "304 Not Modified", fields: ["ETag: \(movie.etag)"])
+            }
         }
         let rangeValid = fields["if-range"] == nil || fields["if-range"] == movie.etag
         // DLNA renderers probe a stored file with HEAD and Range: bytes=0- to learn its full length.
@@ -77,9 +80,11 @@ struct HTTPMediaResponse {
         // to start playback. Both refer to byte zero even without a time index.
         let fromBeginning = timeRange?.range(of: #"^npt=(?:0+|0+:00:00)(?:\.0+)?-$"#,
                                               options: [.regularExpression, .caseInsensitive]) != nil
+        let diagnostic = timeRange.map { _ in (fromBeginning: fromBeginning, includesBytes: fields["range"] != nil) }
         var selectedTime: TransportSlice?
         if requestsTrickMode || (selection == .whole && timeRange != nil && !fromBeginning) {
             var refused = empty("406 Not Acceptable", extra: ["Accept-Ranges: bytes", "contentFeatures.dlna.org: \(features)"])
+            refused.timeRequest = diagnostic
             guard !requestsTrickMode, let layout = movie.transportLayout, fields["range"] == nil, let timeRange,
                   let ms = movie.durationMilliseconds else { return refused }
             let duration = Double(ms) / 1000
@@ -131,6 +136,6 @@ struct HTTPMediaResponse {
         let persistent = noRequestBody && !connectionTokens.contains("close") &&
             (request[2] == "HTTP/1.1" || connectionTokens.contains("keep-alive"))
         return Self(status: status, fields: fieldsOut, start: start, bodyLength: method == "HEAD" ? 0 : count,
-                    permitsConnectionReuse: persistent)
+                    permitsConnectionReuse: persistent, timeRequest: diagnostic)
     }
 }

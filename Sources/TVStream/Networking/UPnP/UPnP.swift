@@ -292,11 +292,18 @@ enum UPnP {
 
     private static func seconds(_ text: String?) -> Double? {
         guard let text else { return nil }
-        let fields = text.split(separator: ":")
-        guard fields.count == 3, let h = Double(fields[0]), let m = Double(fields[1]), let s = Double(fields[2]),
-              h.isFinite, m.isFinite, s.isFinite, h >= 0, (0..<60).contains(m), (0..<60).contains(s) else { return nil }
-        let value = h * 3600 + m * 60 + s
-        return value.isFinite ? value : nil
+        // A missing component, decimal hour or exponent must not become a
+        // bookmark. Accept fractional seconds and unpadded renderer clocks.
+        let fields = text.split(separator: ":", maxSplits: 2, omittingEmptySubsequences: false)
+        func digits(_ value: Substring) -> Bool {
+            !value.isEmpty && value.utf8.allSatisfy { (48...57).contains($0) }
+        }
+        guard fields.count == 3, digits(fields[0]), digits(fields[1]),
+              let hours = Int(fields[0]), let minutes = Int(fields[1]), minutes < 60,
+              fields[2].split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false).allSatisfy(digits),
+              let seconds = Double(fields[2]), (0..<60).contains(seconds) else { return nil }
+        let value = Double(hours) * 3600 + Double(minutes) * 60 + seconds
+        return value <= Double(Int32.max) ? value : nil
     }
 
     private static func time(_ seconds: Double) -> String {

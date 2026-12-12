@@ -23,8 +23,17 @@ actor MediaProbeDiskCache {
     private var writesUntilTrim = 1
     private static let limit = 256
     private static let maximumBytes = 64 * 1024
-    // Full MediaInfo plists also contain this field. Upgrading a revision uses the same slot.
-    private struct DurationRecord: Codable { let duration: Double }
+    // Older duration-only records and full MediaInfo plists share the duration field.
+    // A validated header lets track menus and full probes reuse the first ffprobe run.
+    private struct DurationRecord: Codable {
+        let duration: Double
+        let header: Data?
+    }
+
+    enum Probe: Sendable {
+        case full(MediaInfo)
+        case header(Data)
+    }
 
     init(directory: URL) { self.directory = directory }
 
@@ -32,7 +41,14 @@ actor MediaProbeDiskCache {
         // Earlier headers could cache a guessed duration for elementary streams.
         // Keep using this bounded directory so obsolete entries age out normally.
         let digest = SHA256.hash(data: Data(("header2:" + revision).utf8))
-        let filename = digest.map { String(format: "%02x", $0) }.joined()
+        let digits = Array("0123456789abcdef".utf8)
+        var hex = [UInt8]()
+        hex.reserveCapacity(64)
+        for byte in digest {
+            hex.append(digits[Int(byte >> 4)])
+            hex.append(digits[Int(byte & 15)])
+        }
+        let filename = String(decoding: hex, as: UTF8.self)
         return directory.appendingPathComponent(filename + ".plist")
     }
 
@@ -42,11 +58,14 @@ actor MediaProbeDiskCache {
         return try? Data(contentsOf: file)
     }
 
-    func read(_ revision: String) -> MediaInfo? {
-        guard let data = data(for: revision),
-              let info = try? PropertyListDecoder().decode(MediaInfo.self, from: data),
-              info.subtitleTracks.allSatisfy({ $0.subtitleRoles != nil }) else { return nil }
-        return info
+    func readProbe(_ revision: String) -> Probe? {
+        guard let data = data(for: revision) else { return nil }
+        let decoder = PropertyListDecoder()
+        if let info = try? decoder.decode(MediaInfo.self, from: data),
+           info.duration.isFinite, info.duration >= 0, info.timelineStart.isFinite,
+           info.subtitleTracks.allSatisfy({ $0.subtitleRoles != nil }) { return .full(info) }
+        guard let header = try? decoder.decode(DurationRecord.self, from: data).header else { return nil }
+        return .header(header)
     }
 
     func readDuration(_ revision: String) -> Double? {
@@ -56,26 +75,38 @@ actor MediaProbeDiskCache {
         return value
     }
 
-    func storeDuration(_ duration: Double, revision: String) {
+    func storeDuration(_ duration: Double, revision: String, header: Data? = nil) {
         // A full probe can finish while the list's header read is running.
+        // Never downgrade it. Allow a track scan to upgrade a legacy duration.
+        if let header, header.count <= Self.maximumBytes {
+            if case .full = readProbe(revision) { return }
+            if write(DurationRecord(duration: duration, header: header), revision: revision) { return }
+        }
         guard readDuration(revision) == nil else { return }
-        write(DurationRecord(duration: duration), revision: revision)
+        write(DurationRecord(duration: duration, header: nil), revision: revision)
     }
 
     func store(_ info: MediaInfo, revision: String) { write(info, revision: revision) }
 
-    private func write(_ record: some Encodable, revision: String) {
+    @discardableResult
+    private func write(_ record: some Encodable, revision: String) -> Bool {
         let encoder = PropertyListEncoder()
         encoder.outputFormat = .binary
-        guard let data = try? encoder.encode(record), data.count <= Self.maximumBytes else { return }
+        guard let data = try? encoder.encode(record), data.count <= Self.maximumBytes else { return false }
         let fm = FileManager.default
         do {
             try fm.createDirectory(at: directory, withIntermediateDirectories: true)
             try data.write(to: location(revision), options: .atomic)
-        } catch { return }
+        } catch { return false }
         writesUntilTrim -= 1
-        guard writesUntilTrim == 0 else { return }
-        writesUntilTrim = 16
+        if writesUntilTrim == 0 {
+            writesUntilTrim = 16
+            trim(using: fm)
+        }
+        return true
+    }
+
+    private func trim(using fm: FileManager) {
         let keys: Set<URLResourceKey> = [.contentModificationDateKey, .isRegularFileKey, .isSymbolicLinkKey]
         guard let files = try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(keys),
                                                        options: [.skipsHiddenFiles]), files.count > Self.limit else { return }

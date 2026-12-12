@@ -33,7 +33,9 @@ In version 1.3, the interface, playback control, and media processing occupied 1
 
 ## Resource use
 
-- **Opening the library.** LumaCast restores folders, selected episodes, and positions. Visible rows read the duration from the file header. The details pane for the selected movie and the player request full track and HDR metadata. Up to 32 recently read headers stay in memory within a 2 MiB limit, so selecting a row can reuse the same header. LumaCast defers reading nearby files while preparing or buffering video. Minimizing the window also pauses these requests. The duration and full metadata share one disk cache entry per file version. File size, identity, and timestamps determine whether the entry is current. The disk cache is periodically pruned to 256 entries of up to 64 KiB each.
+- **Opening the library.** LumaCast restores folders, selected episodes, and positions. Visible rows read durations from file headers. The details pane and player request full track and HDR metadata. LumaCast defers reading nearby files while preparing or buffering video. Minimizing the window also pauses these requests.
+- **Metadata cache.** Up to 32 recent headers stay in memory within a 2 MiB limit. Duration and track scans also save the header alongside the duration when both fit in one 64 KiB disk entry. A full probe reuses this header, samples frames when needed for HDR and color checks, then replaces the entry with the result. Older duration-only entries remain readable. File identity, size, timestamps and extension determine whether an entry is current. The disk cache is periodically pruned to 256 entries.
+- **Queue and progress.** When a row moves, the next lookup that encounters an outdated index rebuilds the folder's row positions in one pass. Each metadata update can then change one row in place while preserving existing snapshots. The serial writer saves interim playback positions only for the last successfully saved library revision. A failed library save leaves the previous position recoverable.
 - **Watching for new episodes.** A linked local folder uses one recursive FSEvents subscription. A regular notification refreshes the affected directories. If events are dropped, LumaCast reconciles the entire tree. When FSEvents notifications are unavailable, fallback monitoring shares a budget of 96 file descriptors, runs periodic reconciliations, and retries disconnected drives less often. An incomplete snapshot of an unavailable folder preserves the previous episode list. A single shared subscription tracks changes in the parent directories of manually added files.
 - **Watched status.** An episode's watched status belongs to its folder. Confirmed deletion removes the row and clears the saved position and recovery records. LumaCast can preserve the watched status when the file moves between linked folders. It retains the information needed to detect a move for up to five minutes after the change.
 - **TV discovery.** If a receiver is saved, LumaCast makes one attempt to find it at launch. Opening the TV picker starts discovery and retries while the list is visible. Closing the list cancels the discovery it started.
@@ -43,6 +45,19 @@ In version 1.3, the interface, playback control, and media processing occupied 1
 - **Shutdown.** Each task has an owner. Closing the last window quits the app. On exit, LumaCast cancels imports and network tasks, removes folder subscriptions, withdraws the published stream, and stops the media tools it started.
 
 ## Version comparisons
+
+### Library and metadata measurements against `cd0aaa8`
+
+| Local operation | Before | After |
+|---|---:|---:|
+| Look up all 10,000 episode IDs with an empty row index | 90.48 ms | 4.92 ms |
+| Update the durations of the last 100 episodes in that queue | 97.68 ms | 0.245 ms |
+| ffprobe launches across four passes over 48 MKV files | 192 | 48 |
+| Elapsed time across those four passes | 22.65 s | 5.31 s |
+
+Queue figures are medians of three optimized Swift runs after a 2,000-row warm-up. They measure the store alone, excluding rendering and disk saves. The media comparison used a separate empty disk cache for each build and 48 copies of a two-second H.264/AAC clip. A wrapper counted launches of the bundled ffprobe. Each build read durations, listed tracks twice, then loaded full details in the same file order. Both builds needed 48 launches for the initial duration scan. Timings are from one run per build and depend on the machine. HDR files may require additional frame reads.
+
+`scripts/test-http.sh --require-network` verifies 1,200 overlapping 64 KiB ranges from eight concurrent readers on loopback. All 75 MiB matched the source byte for byte. The test also checks a split header terminator at the 16 KiB limit and rejection of an oversized header.
 
 ### Version 1.17.1 verification
 

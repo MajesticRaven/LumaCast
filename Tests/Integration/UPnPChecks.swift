@@ -250,6 +250,14 @@ private final class ReceiverFixture: URLProtocol, @unchecked Sendable {
         let absolute = try await UPnP.status(receiver)
         try require(absolute.position == 260.5 && absolute.uri == ReceiverFixture.mediaURL,
                     "Read absolute time for an identified track when its relative clock is unavailable")
+        for invalid in ["00::04:20", "00:04:20:", "1.5:00:00", "1e9:00:00", "0:0:1e1", "600000:00:00", "0:60:00"] {
+            ReceiverFixture.reportedTime = invalid
+            let sample = try await UPnP.status(receiver)
+            try require(sample.position == nil, "Malformed receiver clock became a bookmark: \(invalid)")
+        }
+        ReceiverFixture.reportedTime = "1:2:3.75"
+        let unpadded = try await UPnP.status(receiver)
+        try require(unpadded.position == 3723.75, "Unpadded fractional clock was lost")
         let absoluteSeek = try await UPnP.seek(receiver, seconds: 70.2, expectedURI: ReceiverFixture.mediaURL)
         try require(absoluteSeek == 70, "Confirm seek using absolute time")
         ReceiverFixture.absoluteClockOnly = false

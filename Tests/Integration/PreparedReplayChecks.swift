@@ -25,7 +25,10 @@ extension SessionChecks {
             await store.commandTail?.value
         }
         let (first, firstURI) = try await start()
-        await stop()
+        let previousServer = store.hosted?.server
+        store.stopPlayback()
+        try expect(previousServer?.publishedURL == nil, "Stop left the old URL published while awaiting the TV")
+        await store.commandTail?.value
         let direct = root.appendingPathComponent("direct-replay.mp4")
         try Data([1]).write(to: direct)
         store.add([direct])

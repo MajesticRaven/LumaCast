@@ -24,8 +24,12 @@ enum MediaTools {
     private static let headerCache = RecentProbeHeaders()
     private static let activeHeaders = SharedMediaRequests<String, Data>()
     private static let diskCache: MediaProbeDiskCache? = {
+        #if LUMACAST_MEDIA_TEST
+        let caches = RemuxWorkspace.base.deletingLastPathComponent()
+        #else
         guard Bundle.main.bundleIdentifier == "local.lumacast.player",
               let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return nil }
+        #endif
         return MediaProbeDiskCache(directory: caches.appendingPathComponent("LumaCast/MediaInfo-v1", isDirectory: true))
     }()
     private static let scratchPrefix = RemuxWorkspace.base.standardizedFileURL.path + "/"
@@ -65,14 +69,14 @@ enum MediaTools {
             let disk = diskCache(for: url)
             let value: Double
             if let saved = await disk?.readDuration(revision) {
+                try verifyRevision(revision, of: url)
                 value = saved
             } else {
                 try Task.checkCancellation()
-                let root = try await readHeader(url, revision: revision)
-                let selected = try primaryVideo(in: root["streams"] as? [Fields] ?? [])
-                value = duration(format: root["format"] as? Fields ?? [:], video: selected.video)
+                let header = try await readHeader(url, revision: revision)
+                value = header.duration
                 try Task.checkCancellation()
-                await disk?.storeDuration(value, revision: revision)
+                await disk?.storeDuration(value, revision: revision, header: header.data)
             }
             try Task.checkCancellation()
             durationCache.setObject(NSNumber(value: value), forKey: revision as NSString)
@@ -94,34 +98,40 @@ enum MediaTools {
     }
 
     static func readTrackLists(_ url: URL) async throws -> (audio: [MediaTrack], subtitles: [MediaTrack]) {
+        try Task.checkCancellation()
         let revision = try fileRevision(url)
         if let info = probeCache.object(forKey: revision as NSString)?.info {
             return (info.audioTracks, info.subtitleTracks)
         }
-        if let info = await diskCache(for: url)?.read(revision) {
+        let disk = diskCache(for: url)
+        let cached = await disk?.readProbe(revision)
+        if case .full(let info) = cached {
             try verifyRevision(revision, of: url)
             return (info.audioTracks, info.subtitleTracks)
         }
-        let root = try await readHeader(url, revision: revision)
-        let streams = root["streams"] as? [Fields] ?? []
-        _ = try primaryVideo(in: streams)
+        let header = try await readHeader(url, revision: revision, cached: cached)
         try verifyRevision(revision, of: url)
-        return (tracks(streams, kind: "audio"), tracks(streams, kind: "subtitle"))
+        if !header.fromDisk {
+            await disk?.storeDuration(header.duration, revision: revision, header: header.data)
+        }
+        return (tracks(header.streams, kind: "audio"), tracks(header.streams, kind: "subtitle"))
     }
 
     private static func readMetadata(_ url: URL, revision: String) async throws -> MediaInfo {
         try Task.checkCancellation()
         if let cached = probeCache.object(forKey: revision as NSString) { return cached.info }
         let disk = diskCache(for: url)
-        if let cached = await disk?.read(revision) {
+        let cached = await disk?.readProbe(revision)
+        if case .full(let info) = cached {
             try Task.checkCancellation()
-            probeCache.setObject(ProbeResult(cached), forKey: revision as NSString)
-            return cached
+            try verifyRevision(revision, of: url)
+            probeCache.setObject(ProbeResult(info), forKey: revision as NSString)
+            return info
         }
-        let root = try await readHeader(url, revision: revision)
-        let streams = root["streams"] as? [Fields] ?? []
-        let (videos, video, videoIndex) = try primaryVideo(in: streams)
-        let format = root["format"] as? Fields ?? [:]
+        let header = try await readHeader(url, revision: revision, cached: cached)
+        let streams = header.streams
+        let (videos, video, videoIndex) = header.selected
+        let format = header.format
         let rawFormat = format["format_name"] as? String ?? ""
         let transfer = video["color_transfer"] as? String ?? ""
         let primaries = video["color_primaries"] as? String ?? ""
@@ -130,7 +140,7 @@ enum MediaTools {
         let rawDepth = integer(video["bits_per_raw_sample"])
         let depth = rawDepth.flatMap { $0 > 0 ? $0 : nil } ?? bitsPerComponent(pixel)
         let videoTag = video["codec_tag_string"] as? String ?? ""
-        let duration = duration(format: format, video: video)
+        let duration = header.duration
         var sideData = video["side_data_list"] as? [Fields] ?? []
         // Some dual-track DV files describe their enhancement layer separately.
         let extraDV = videos.filter { integer($0["index"]) != videoIndex }.flatMap { $0["side_data_list"] as? [Fields] ?? [] }
@@ -198,10 +208,37 @@ enum MediaTools {
         return info
     }
 
-    private static func readHeader(_ url: URL, revision: String) async throws -> Fields {
+    private struct Header {
+        let data: Data
+        let fromDisk: Bool
+        let streams: [Fields]
+        let format: Fields
+        let selected: (videos: [Fields], video: Fields, index: Int)
+        var duration: Double { MediaTools.duration(format: format, video: selected.video) }
+
+        init(_ data: Data, fromDisk: Bool) throws {
+            let root = try MediaTools.json(data)
+            if (root["packets"] as? [Fields] ?? []).contains(where: { packet in
+                (packet["side_data_list"] as? [Fields] ?? []).contains { $0["side_data_type"] as? String == "Encryption info" }
+            }) {
+                throw MediaFailure(L10n.text("This video is copy-protected. Open it in the app where you purchased or downloaded it."))
+            }
+            self.data = data
+            self.fromDisk = fromDisk
+            streams = root["streams"] as? [Fields] ?? []
+            format = root["format"] as? Fields ?? [:]
+            selected = try MediaTools.primaryVideo(in: streams)
+        }
+    }
+
+    private static func readHeader(_ url: URL, revision: String, cached: MediaProbeDiskCache.Probe? = nil) async throws -> Header {
+        try Task.checkCancellation()
         if url.pathExtension.lowercased() == "iso" {
             throw MediaFailure(L10n.text("Open the ISO image in Finder and choose a video file inside."))
         }
+        // A damaged or obsolete cached header is a miss. Only a fresh probe
+        // can establish whether the video itself is unreadable.
+        if case .header(let bytes) = cached, let header = try? Header(bytes, fromDisk: true) { return header }
         let data = try await activeHeaders.value(for: revision) {
             if let cached = await headerCache.read(revision) { return cached }
             let entries = "format=format_name,duration,start_time:format_tags=major_brand:stream=index,codec_name,codec_tag_string,codec_type,profile,level,has_b_frames,bits_per_raw_sample,width,height,sample_aspect_ratio,pix_fmt,color_primaries,color_transfer,color_space,color_range,duration,channels,field_order,avg_frame_rate,r_frame_rate,sample_rate:stream_tags=language,title,alpha_mode:stream_disposition=default,attached_pic,forced,hearing_impaired,comment:stream_side_data=\(sideFields)"
@@ -217,13 +254,7 @@ enum MediaTools {
             await headerCache.store(data, revision: revision)
             return data
         }
-        let root = try json(data)
-        if (root["packets"] as? [Fields] ?? []).contains(where: { packet in
-            (packet["side_data_list"] as? [Fields] ?? []).contains { $0["side_data_type"] as? String == "Encryption info" }
-        }) {
-            throw MediaFailure(L10n.text("This video is copy-protected. Open it in the app where you purchased or downloaded it."))
-        }
-        return root
+        return try Header(data, fromDisk: false)
     }
 
     private static func verifyRevision(_ revision: String, of url: URL) throws {
