@@ -22,8 +22,17 @@ final class PlayerStore: ObservableObject {
     @Published var folders: [SeriesFolder] = []
     @Published var folderPlaybackSettings: [UUID: FolderPlaybackSettings] = [:]
     @Published var selectedFolderID: UUID?
-    @Published var queues: [UUID: [QueueItem]] = [:] {
-        didSet { validateNextEpisodeCountdown() }
+    // @Published's get/set path copies the entire season when a single duration
+    // arrives. Notify before yielding storage so Swift can mutate unique arrays
+    // in place, while real snapshots still get normal copy-on-write isolation.
+    private var queueStorage: [UUID: [QueueItem]] = [:]
+    var queues: [UUID: [QueueItem]] {
+        get { queueStorage }
+        _modify {
+            objectWillChange.send()
+            defer { validateNextEpisodeCountdown() }
+            yield &queueStorage
+        }
     }
     @Published var unavailableFolders: Set<UUID> = [] {
         didSet {
@@ -293,6 +302,9 @@ final class PlayerStore: ObservableObject {
         let old = hosted
         hosted = nil
         if let old {
+            // Withdrawing the local stream must not wait for a queued command
+            // or an unreachable TV. The final status check still uses its URI.
+            old.server.revoke()
             var firstClock: (queue: UUID, previous: UUID?, watched: Bool)?
             if stoppedActiveFilm, old.id == currentID, !old.playbackConfirmed,
                let queue = folderForItem[old.id], let asset = item(old.id) {

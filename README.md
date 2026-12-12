@@ -83,6 +83,7 @@ scripts/test-session.sh
 scripts/test-power.sh
 scripts/test-tool-lifecycle.sh
 scripts/test-appearance.sh
+scripts/test-localization.sh
 scripts/test-queue.sh
 scripts/test-folder-browser.sh
 scripts/test-series-directory.sh

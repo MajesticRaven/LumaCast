@@ -112,11 +112,16 @@ private enum HTTPChecks {
         let mixedSeek = plan("GET", ["TimeSeekRange.dlna.org: npt=0.1-", "Range: bytes=9-10"])
         try expect(mixedSeek.status.hasPrefix("206") && mixedSeek.start == 9 && mixedSeek.bodyLength == 2,
                    "Honor byte fallback supplied by DLNA peer")
+        try expect(mixedSeek.timeRequest?.includesBytes == true && mixedSeek.timeRequest?.fromBeginning == false &&
+                   timeProbe.timeRequest?.fromBeginning == true && direct.timeRequest == nil,
+                   "Seek diagnostics must agree with the parsed request")
         try expect(plan("GET", ["If-None-Match: W/" + media.etag]).status.hasPrefix("304"), "ETag validation")
         try expect(plan("GET", ["If-Range: \"different\"", "Range: bytes=-3"]).bodyLength == length, "Stale If-Range")
         try expect(plan("GET", ["If-Range: " + media.etag, "Range: bytes=-3"]).bodyLength == 3, "Matching If-Range")
         try expect(plan("POST").status.hasPrefix("405"), "Methods")
         try expect(plan("GET", [], path: "/media/not-issued/video.mkv").status.hasPrefix("404"), "Ungrantable paths")
+        try expect(plan("GET", [], path: "?" + media.path).status.hasPrefix("404"), "A query alone is not a media path")
+        try expect(plan("GET", [], path: media.path + "?v=1").status.hasPrefix("200"), "Ignore query after a valid path")
         let replacement = try PublishedMovie(file: file, mimeType: "video/x-matroska", duration: nil, id: UUID())
         let oldToken = HTTPMediaResponse.plan(for: replacement, header: "GET \(media.path) HTTP/1.1")
         try expect(oldToken.status.hasPrefix("404"), "Previous token rejected by new publication")
@@ -222,6 +227,7 @@ private enum HTTPChecks {
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.timeoutIntervalForRequest = 4
         configuration.timeoutIntervalForResource = 8
+        configuration.httpMaximumConnectionsPerHost = 8
         let client = URLSession(configuration: configuration)
         defer { client.invalidateAndCancel() }
         func request(_ url: URL, _ method: String = "GET", _ range: String? = nil,
@@ -243,6 +249,7 @@ private enum HTTPChecks {
         let original = try await server.publish(file: file, mimeType: "video/x-matroska", rendererHost: "127.0.0.1", duration: 12.5)
         try expect(try await server.isReachable(at: original, from: "127.0.0.1"), "Published endpoint is on the current route")
         _ = try await request(original, "HEAD")
+        try await checkFragmentedHeader(on: original)
         try expect(!server.hasRecentMediaTransfer(at: original, within: 60), "HEAD alone must not mark active media delivery")
         try checkRangeRetries(on: original, expected: expected)
         try expect(server.hasRecentMediaTransfer(at: original, within: 60), "Body data has been sent for this publication")
@@ -268,6 +275,7 @@ private enum HTTPChecks {
         try expect(startup.1.statusCode == 200 && startup.0 == expected, "HTTP renderer initial media GET")
         let timeOnly = try await request(original, timeRange: "npt=7.0-")
         try expect(timeOnly.1.statusCode == 406 && timeOnly.0.isEmpty, "HTTP DLNA time-only refusal")
+        try await checkConcurrentRanges(on: original, expected: expected, client: client)
         let transportSamples = ProcessInfo.processInfo.environment["LUMACAST_TEST_TS_DIR"].map { path in
             ["vbr.ts", "cbr.ts", "disc.m2ts"].map { URL(fileURLWithPath: path).appendingPathComponent($0) }
         } ?? []
@@ -388,6 +396,53 @@ private enum HTTPChecks {
         let retry = try await request(large, "GET", "bytes=17-20")
         try expect(retry.0 == expected[17...20], "Abandoning a GET must preserve independent retry offsets")
         print("PASS live localhost HEAD/GET/206/406/416, keep-alive, pipelined retries, stalled readers, byte identity and revocation")
+    }
+
+    static func checkConcurrentRanges(on url: URL, expected: Data, client: URLSession) async throws {
+        let size = 64 * 1024
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for reader in 0..<8 {
+                group.addTask {
+                    for sequence in 0..<150 {
+                        let start = (reader * 65537 + sequence * 7919) % (expected.count - size + 1)
+                        let end = start + size
+                        var request = URLRequest(url: url)
+                        request.setValue("bytes=\(start)-\(end - 1)", forHTTPHeaderField: "Range")
+                        let (data, response) = try await client.data(for: request)
+                        try expect((response as? HTTPURLResponse)?.statusCode == 206 && data == expected[start..<end],
+                                   "Incorrect concurrent range for reader \(reader), request \(sequence)")
+                    }
+                }
+            }
+            try await group.waitForAll()
+        }
+        print("PASS 8 concurrent readers, 1,200 overlapping ranges and 75 MiB verified byte for byte")
+    }
+
+    static func checkFragmentedHeader(on url: URL) async throws {
+        let prefix = "HEAD \(url.path) HTTP/1.1\r\nConnection: close\r\nX-Pad: "
+        for extra in 0...1 {
+            let fd = try connect(to: url)
+            defer { close(fd) }
+            let padding = String(repeating: "a", count: 16 * 1024 + extra - prefix.utf8.count)
+            // Both requests must still be incomplete and below the rejection
+            // threshold until the last write, even on a fast loopback socket.
+            try send(prefix + padding + "\r\n", to: fd)
+            try await Task.sleep(for: .milliseconds(50))
+            try send("\r\n", to: fd)
+            var response = Data()
+            var buffer = [UInt8](repeating: 0, count: 1024)
+            while response.count < 12 {
+                let count = Darwin.recv(fd, &buffer, buffer.count, 0)
+                if count < 0 && errno == EINTR { continue }
+                try expect(count > 0, "Missing response to fragmented header")
+                response.append(contentsOf: buffer.prefix(count))
+            }
+            let expected = extra == 0 ? "200" : "431"
+            try expect(String(decoding: response, as: UTF8.self).hasPrefix("HTTP/1.1 " + expected),
+                       "Header limit depends on TCP segmentation")
+        }
+        print("PASS fragmented header delimiter at the 16 KiB boundary and oversized request")
     }
 
     /// Use one real TCP stream so a client library cannot silently reconnect

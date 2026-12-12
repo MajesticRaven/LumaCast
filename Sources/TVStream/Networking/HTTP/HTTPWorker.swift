@@ -21,10 +21,12 @@ final class HTTPWorker: @unchecked Sendable {
     var supportsTimeSeek: Bool { movie?.supportsTimeSeek == true }
     private static let requestsPerConnection = 32
     private static let idleSeconds = 5
+    private static let maxHeaderBytes = 16 * 1024
     private static let headerEnd = Data([13, 10, 13, 10])
     private final class Peer {
         let connection: NWConnection
         let timer: DispatchSourceTimer
+        var header = Data()
         var seeking: Task<Void, Never>?
         var headerDeadline: DispatchTime? {
             didSet { timer.schedule(deadline: headerDeadline ?? .distantFuture, leeway: .milliseconds(100)) }
@@ -204,18 +206,23 @@ final class HTTPWorker: @unchecked Sendable {
         guard let peer = connections[ObjectIdentifier(connection)] else { return }
         let seconds = requestsLeft == Self.requestsPerConnection ? 12 : Self.idleSeconds
         peer.headerDeadline = .now() + .seconds(seconds)
-        receiveHeader(peer, movie: movie, bytes: pending, eof: eof, requestsLeft: requestsLeft)
+        receiveHeader(peer, movie: movie, chunk: pending, eof: eof, requestsLeft: requestsLeft)
     }
 
-    private func receiveHeader(_ peer: Peer, movie: PublishedMovie, bytes: Data, eof: Bool, requestsLeft: Int) {
+    private func receiveHeader(_ peer: Peer, movie: PublishedMovie, chunk: Data, eof: Bool, requestsLeft: Int) {
         let connection = peer.connection
-        if let end = bytes.range(of: Self.headerEnd) {
+        // Keep one buffer across receives. Only the last three bytes of an
+        // incomplete header can participate in a newly arrived CRLF pair.
+        let start = max(0, peer.header.count - (Self.headerEnd.count - 1))
+        peer.header.append(chunk)
+        if let end = peer.header.range(of: Self.headerEnd, in: start..<peer.header.endIndex) {
             peer.headerDeadline = nil
-            if end.lowerBound > 16384 { emptyResponse(connection, status: "431 Request Header Fields Too Large"); return }
-            let header = String(decoding: bytes[..<end.lowerBound], as: UTF8.self)
-            let pending = Data(bytes[end.upperBound...])
+            if end.lowerBound > Self.maxHeaderBytes { emptyResponse(connection, status: "431 Request Header Fields Too Large"); return }
+            let header = String(decoding: peer.header[..<end.lowerBound], as: UTF8.self)
+            let pending = Data(peer.header[end.upperBound...])
+            peer.header = Data()
             respond(connection, movie: movie, header: header, pending: pending, eof: eof, requestsLeft: requestsLeft)
-        } else if bytes.count > 16384 {
+        } else if peer.header.count >= Self.maxHeaderBytes + Self.headerEnd.count {
             peer.headerDeadline = nil
             emptyResponse(connection, status: "431 Request Header Fields Too Large")
         } else if eof {
@@ -224,9 +231,7 @@ final class HTTPWorker: @unchecked Sendable {
             connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) { [weak self] data, _, complete, error in
                 guard let self, self.connections[ObjectIdentifier(connection)] != nil else { return }
                 if error != nil { self.finish(connection); return }
-                var buffer = bytes
-                if let data { buffer.append(data) }
-                self.receiveHeader(peer, movie: movie, bytes: buffer, eof: complete, requestsLeft: requestsLeft)
+                self.receiveHeader(peer, movie: movie, chunk: data ?? Data(), eof: complete, requestsLeft: requestsLeft)
             }
         }
     }
@@ -234,15 +239,12 @@ final class HTTPWorker: @unchecked Sendable {
     private func respond(_ connection: NWConnection, movie: PublishedMovie, header: String, pending: Data, eof: Bool,
                          requestsLeft: Int) {
         let response = HTTPMediaResponse.plan(for: movie, header: header)
-        if let timeHeader = header.components(separatedBy: "\r\n").first(where: { $0.lowercased().hasPrefix("timeseekrange.dlna.org:") }) {
-            let value = String(timeHeader.dropFirst("timeseekrange.dlna.org:".count)).trimmingCharacters(in: .whitespaces)
-            let range = MediaTimeRange(value, duration: Double(movie.durationMilliseconds ?? .max) / 1000)
-            if let range, range.start == 0 && range.end == nil {
+        if let timeRequest = response.timeRequest {
+            if timeRequest.fromBeginning {
                 if !loggedTimeStart { Self.log.info("Receiver requested the beginning by time"); loggedTimeStart = true }
             } else if !loggedTimeSeek {
                 loggedTimeSeek = true
-                let includesBytes = header.localizedCaseInsensitiveContains("\r\nRange:")
-                Self.log.info("Receiver requested a time seek. Byte range present: \(includesBytes, privacy: .public). Transport seek available: \(movie.supportsTimeSeek, privacy: .public)")
+                Self.log.info("Receiver requested a time seek. Byte range present: \(timeRequest.includesBytes, privacy: .public). Transport seek available: \(movie.supportsTimeSeek, privacy: .public)")
             }
         }
         if let requested = response.requestedTime, let peer = connections[ObjectIdentifier(connection)] {

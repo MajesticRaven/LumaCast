@@ -89,26 +89,33 @@ extension PlayerStore {
 
     private func coalesceManualRows(_ rows: [QueueItem], moved: Set<UUID> = [], added: Set<UUID> = [], resume: UUID?)
         -> (rows: [QueueItem], aliases: [UUID: UUID]) {
-        var preferred: [ManualFileKey: QueueItem] = [:]
+        var preferred: [ManualFileKey: Int] = [:]
         func priority(_ row: QueueItem) -> Int {
             if moved.contains(row.id) { return 4 }
             if row.id == currentID { return 3 }
             if row.position > 0 || row.watched { return 2 }
             return added.contains(row.id) ? 0 : 1
         }
-        for row in rows {
+        var duplicates = Set<Int>()
+        for (index, row) in rows.enumerated() {
             guard let key = ManualFileKey(row) else { continue }
-            if let other = preferred[key], priority(other) > priority(row) ||
-                (priority(other) == priority(row) && row.id != resume) { continue }
-            preferred[key] = row
+            if let previous = preferred[key] {
+                let old = priority(rows[previous]), new = priority(row)
+                if old > new || (old == new && row.id != resume) {
+                    duplicates.insert(index)
+                    continue
+                }
+                duplicates.insert(previous)
+            }
+            preferred[key] = index
         }
+        guard !duplicates.isEmpty else { return (rows, [:]) }
         var aliases: [UUID: UUID] = [:]
-        let retained = rows.filter { row in
-            guard let key = ManualFileKey(row), let winner = preferred[key], winner.id != row.id else { return true }
-            aliases[row.id] = winner.id
-            return false
+        for index in duplicates {
+            let row = rows[index]
+            if let key = ManualFileKey(row), let winner = preferred[key] { aliases[row.id] = rows[winner].id }
         }
-        return (retained, aliases)
+        return (rows.filter { aliases[$0.id] == nil }, aliases)
     }
 
     func coalesceRestoredManualRows() -> Bool {

@@ -72,6 +72,9 @@ final class LibraryPersistence {
     private(set) var inUseByAnotherInstance = false
     private(set) var ownerPID: pid_t?
     private var validatedPrimary: FileVersion?
+    // Initialized during restore, then accessed only by the serial writer.
+    // The main actor can already be working with a newer, uncommitted revision.
+    private var committedRevision: UUID?
     private var needsBackup = false
     private var historyToForget = Set<UUID>() // writer queue
     private var backupOnlyLinkedRows: [UUID: Set<UUID>] = [:] // writer queue
@@ -141,6 +144,7 @@ final class LibraryPersistence {
         let primary = manifest(at: url)
         if case let .loaded(state) = primary {
             validatedPrimary = FileVersion(url)
+            committedRevision = state.revision
             if canSave { writer.async { self.inspectOldHistory(against: state) } }
             return (state, canSave ? nil : L10n.text("Couldn’t open the library for writing. Check available disk space and permissions."), false)
         }
@@ -177,7 +181,10 @@ final class LibraryPersistence {
         if var state {
             _ = state.migrateIfNeeded()
             // Commit the recovered revision now, before another launch can see only an older backup.
-            do { try writeManifest(JSONEncoder().encode(state)) }
+            do {
+                try writeManifest(JSONEncoder().encode(state))
+                committedRevision = state.revision
+            }
             catch { return (state, L10n.text("The library was recovered, but it couldn’t be saved. Check available disk space and permissions."), true) }
             let recovered = state
             writer.async { self.inspectOldHistory(against: recovered) }
@@ -321,6 +328,7 @@ final class LibraryPersistence {
         writer.async { [self] in
             do {
                 try writeManifest(JSONEncoder().encode(state), cleaning: state)
+                committedRevision = state.revision
             } catch {
                 Task { @MainActor in onError(error) }
             }
@@ -329,6 +337,9 @@ final class LibraryPersistence {
 
     fileprivate func save(_ checkpoint: PlaybackCheckpoint, onError: @escaping @MainActor (Error) -> Void) {
         writer.async { [self] in
+            // A failed manifest write already reports an error. Preserve the last
+            // usable checkpoint until a replacement manifest actually succeeds.
+            guard committedRevision == checkpoint.revision else { return }
             do {
                 try JSONEncoder().encode(checkpoint).write(to: checkpointURL, options: .atomic)
             } catch {

@@ -23,8 +23,10 @@ extension PlayerStore {
         if let row = lastKnownRow[id], rows.indices.contains(row), rows[row].id == id {
             return ItemIndex(queue: queue, row: row)
         }
-        guard let row = rows.firstIndex(where: { $0.id == id }) else { return nil }
-        lastKnownRow[id] = row
+        // A monitor batch or a folder track scan may visit every episode.
+        // Repair the whole queue once on a miss, including after a reorder.
+        for (row, item) in rows.enumerated() { lastKnownRow[item.id] = row }
+        guard let row = lastKnownRow[id], rows.indices.contains(row), rows[row].id == id else { return nil }
         return ItemIndex(queue: queue, row: row)
     }
 
