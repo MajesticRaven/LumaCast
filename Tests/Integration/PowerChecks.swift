@@ -53,6 +53,11 @@ struct PowerChecks {
                 throw Failure("Disposable home and app identity expected")
             }
             let delegate = LumaCastDelegate()
+            let deadline = Date().addingTimeInterval(5)
+            while delegate.store.restoring && Date() < deadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            }
+            guard !delegate.store.restoring else { throw Failure("Library restoration timed out") }
             let pid = ProcessInfo.processInfo.processIdentifier
             if CommandLine.arguments.contains("--compete") {
                 guard delegate.store.persistence.inUseByAnotherInstance, !delegate.store.persistence.canSave,

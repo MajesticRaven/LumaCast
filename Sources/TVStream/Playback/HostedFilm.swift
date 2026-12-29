@@ -58,11 +58,14 @@ final class FullFilm {
         self.duration = media.duration.isFinite && media.duration > 0 ? media.duration : duration
     }
 
-    func hasCurrentFiles(for settings: PlayerStore.PreparationSettings) -> Bool {
-        guard let sourceRevision, (try? MediaTools.fileRevision(settings.url)) == sourceRevision else { return false }
-        if media.url == settings.url { return true }
+    @MainActor
+    func hasCurrentFiles(for settings: PlayerStore.PreparationSettings) async -> Bool {
+        let output = media.url
+        guard let sourceRevision, (try? await PlayerStore.readRevision(settings.url)) == sourceRevision,
+              !Task.isCancelled, media.url == output else { return false }
+        if output == settings.url { return true }
         guard let preparedRevision else { return false }
-        return (try? MediaTools.fileRevision(media.url)) == preparedRevision
+        return (try? await PlayerStore.readRevision(output)) == preparedRevision && media.url == output
     }
 
     deinit { media.cleanup() }
@@ -91,6 +94,9 @@ final class HostedFilm {
     var nextEpisode: NextEpisode?
     var deferredAudioChange = false
     var isSamsungCompatibilityCopy: Bool { source.isSamsungCompatibilityCopy }
+    // A successful Play may precede the first clock sample. Only the latter
+    // can confirm a new bookmark, but an accepted stream can already be reused.
+    var playAcknowledged = false
     var playbackConfirmed = false
     // A requested start time becomes a bookmark only after the receiver confirms it.
     var pendingResumePosition: Double? {
@@ -113,12 +119,12 @@ final class HostedFilm {
         return text
     }
 
-    var byteCount: Int64? {
-        (try? prepared.url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init)
-    }
+    let byteCount: Int64?
+    var pendingSubtitleConfirmation = false
 
     init(id: UUID, device: RendererDevice, prepared: PreparedMedia, mimeType: String, server: FileServer,
-         url: URL, access: FileAccess, duration: Double, source: FullFilm?, offset: Double?) {
+         url: URL, access: FileAccess, duration: Double, source: FullFilm?, offset: Double?, byteCount: Int64?) {
+        self.byteCount = byteCount
         self.id = id
         self.device = device
         self.prepared = prepared

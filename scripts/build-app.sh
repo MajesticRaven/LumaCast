@@ -25,20 +25,7 @@ trap 'rm -rf "$stage"' EXIT
 bundle="$stage/LumaCast.app"
 /usr/bin/ditto "$derived/Build/Products/Release/LumaCast.app" "$bundle"
 /usr/bin/codesign --verify --deep --strict "$bundle"
-python3 - "$bundle/Contents" <<'PY'
-from pathlib import Path
-import subprocess
-import sys
-
-contents = Path(sys.argv[1])
-runner = contents / "Helpers" / "LumaMediaRunner"
-for name in ("ffmpeg", "ffprobe"):
-    # The pipe remains open while the tool runs, as it does in the application.
-    with subprocess.Popen([runner, contents / "Resources" / "Tools" / name, "-version"],
-                          stdin=subprocess.PIPE, stdout=subprocess.DEVNULL) as process:
-        if process.wait(timeout=15) != 0:
-            raise SystemExit(f"Failed to start bundled {name}")
-PY
+python3 "$root/scripts/build-info.py" --verify "$bundle/Contents"
 if [[ -d "$destination" ]]; then
     python3 - "$bundle" "$destination" <<'PY'
 import ctypes

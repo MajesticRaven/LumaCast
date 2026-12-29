@@ -22,8 +22,9 @@ extension MediaTools {
     @discardableResult
     static func encodeMovie(_ tool: URL, arguments: [String], output: URL, indexReservation: Int?, writeColor: Bool = false,
                             videoHashOutput: [String] = [], estimatedOutputBytes: Int64 = 0, duration: Double,
+                            availableBytes: (@Sendable () throws -> Int64)? = nil,
                             progress: (@Sendable (Double) -> Void)? = nil) async throws -> Data {
-        let space = EncodingDiskSpace(directory: output.deletingLastPathComponent())
+        let space = EncodingDiskSpace(directory: output.deletingLastPathComponent(), availableBytes: availableBytes)
         let spareBytes = try space.check(estimatedOutputBytes: estimatedOutputBytes)
         let mov = ["mp4", "mov", "3gp", "3g2"].contains(output.pathExtension)
         func write(reserving bytes: Int?) async throws -> Data {
@@ -37,20 +38,35 @@ extension MediaTools {
                     options = ["-movflags", writeColor ? "+faststart+write_colr" : "+faststart"]
                 }
             }
-            let command = ["-y"] + arguments + options + [output.path] + videoHashOutput
+            let replacing = FileManager.default.fileExists(atPath: output.path)
+            let destination = replacing ? output.deletingLastPathComponent()
+                .appendingPathComponent(UUID().uuidString).appendingPathExtension(output.pathExtension) : output
+            let command = ["-y"] + arguments + options + [destination.path] + videoHashOutput
             progress?(0)
-            return try await ToolCommand.run(tool, command, hashOutput: !videoHashOutput.isEmpty) { line in
-                if line.hasPrefix("progress=") { try space.checkIfDue() }
-                else if line.hasPrefix("out_time_us="), let time = Double(line.dropFirst(12)), duration > 0 {
-                    progress?(min(0.98, max(0, time / 1_000_000 / duration)))
+            do {
+                let result = try await ToolCommand.run(tool, command, hashOutput: !videoHashOutput.isEmpty, diskSpace: space) { line in
+                    if line.hasPrefix("out_time_us="), let time = Double(line.dropFirst(12)), duration > 0 {
+                        progress?(min(0.98, max(0, time / 1_000_000 / duration)))
+                    }
                 }
+                try Task.checkCancellation()
+                try space.check()
+                guard let size = try? destination.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > 0 else {
+                    throw MediaFailure(L10n.text("Could not prepare the video for the TV. Check whether it opens on your Mac."))
+                }
+                if replacing, rename(destination.path, output.path) != 0 {
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                }
+                return result
+            } catch {
+                try? FileManager.default.removeItem(at: destination)
+                throw error
             }
         }
         if mov, let bytes = indexReservation, Int64(bytes) <= (spareBytes ?? .max) {
             do { return try await write(reserving: bytes) }
             catch is InsufficientMovieIndex {
                 try Task.checkCancellation()
-                try FileManager.default.removeItem(at: output)
                 try space.check(estimatedOutputBytes: estimatedOutputBytes)
             }
         }
@@ -58,32 +74,39 @@ extension MediaTools {
     }
 }
 
-/// After the preflight check, only the encoder's serial progress reader accesses this object.
-private final class EncodingDiskSpace: @unchecked Sendable {
+struct EncodingDiskSpace: Sendable {
+    static let reserve: Int64 = 256 * 1_024 * 1_024
     let directory: URL
-    private var nextCheck = ContinuousClock.now
+    var availableBytes: (@Sendable () throws -> Int64)? = nil
 
-    init(directory: URL) { self.directory = directory }
+    // A remux keeps roughly the original bytes. A video transcode can be
+    // substantially smaller or larger, so use its target bitrate instead.
+    static func estimate(source: Int64, fraction: Double = 1, duration: Double = 0, bitrate: Double = 0) -> Int64 {
+        let copy = Double(max(0, source)) * (fraction.isFinite ? min(1, max(0, fraction)) : 1)
+        let bytes = duration.isFinite && duration > 0 && bitrate > 0 ? duration * bitrate / 8 : copy
+        guard bytes > 0 else { return 0 }
+        let total = bytes * 1.02 + 1_048_576
+        return total < Double(Int64.max) ? Int64(total.rounded(.up)) : .max
+    }
 
-    func checkIfDue() throws {
-        if ContinuousClock.now >= nextCheck { try check() }
+    static func spare(available: Int64, estimatedOutputBytes: Int64) throws -> Int64 {
+        let estimate = max(0, estimatedOutputBytes)
+        guard available >= reserve, available - reserve >= estimate else {
+            let required = min(estimate, Int64.max - reserve) + reserve
+            let need = required.formatted(.byteCount(style: .file).locale(InterfaceLanguage.active.locale))
+            let free = max(0, available).formatted(.byteCount(style: .file).locale(InterfaceLanguage.active.locale))
+            throw MediaFailure(L10n.text("Free up disk space. About \(need) is needed including the reserve. Available space is \(free)."))
+        }
+        return available - reserve - estimate
     }
 
     @discardableResult
     func check(estimatedOutputBytes: Int64 = 0) throws -> Int64? {
-        let disk = try FileManager.default.attributesOfFileSystem(forPath: directory.path)
-        nextCheck = .now + .seconds(1)
-        if let bytes = (disk[.systemFreeSize] as? NSNumber)?.int64Value {
-            let reserve: Int64 = 256 * 1_024 * 1_024
-            guard bytes >= reserve else {
-                throw MediaFailure(L10n.text("There is less than 256 MB of free space. Free up space to prepare the video."))
-            }
-            if estimatedOutputBytes > bytes - reserve {
-                let size = estimatedOutputBytes.formatted(.byteCount(style: .file).locale(InterfaceLanguage.active.locale))
-                throw MediaFailure(L10n.text("The temporary copy needs about \(size). Free up space on your Mac."))
-            }
-            return bytes - reserve - estimatedOutputBytes
+        if let availableBytes {
+            return try Self.spare(available: availableBytes(), estimatedOutputBytes: estimatedOutputBytes)
         }
-        return nil
+        let disk = try FileManager.default.attributesOfFileSystem(forPath: directory.path)
+        guard let bytes = (disk[.systemFreeSize] as? NSNumber)?.int64Value else { return nil }
+        return try Self.spare(available: bytes, estimatedOutputBytes: estimatedOutputBytes)
     }
 }

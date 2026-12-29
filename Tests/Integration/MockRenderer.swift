@@ -19,11 +19,22 @@ struct RendererStatus {
     var position: Double?, duration: Double?, uri: URL?
     var playbackError = false
 }
-enum RendererError: Error { case seekUnavailable(Int), soap(Int, String) }
+enum RendererError: Error {
+    case seekUnavailable(Int), soap(Int, String)
+
+    var isCancellation: Bool { false }
+    var diagnosticCode: Int? {
+        switch self {
+        case .soap(let code, _), .seekUnavailable(let code): return code
+        }
+    }
+}
 @MainActor enum UPnP {
     static var refuseSeek = false
     static var seekClockOffset: Double = 0
     static var addressedChecks = 0
+    static var holdNextVerification = false
+    static var heldVerification: CheckedContinuation<Void, Never>?
     static var delayNextLoad = false
     static var rejectLoads = 0
     static var didLoad: ((String) -> Void)?
@@ -41,6 +52,7 @@ enum RendererError: Error { case seekUnavailable(Int), soap(Int, String) }
     static var multicastVisible = true
     static var holdDiscoveryOpen = false
     static var addressedReceiver: RendererDevice?
+    static var addressTimeout = false
     static var online = true
     static var actual = RendererStatus(state: "STOPPED", position: 0, duration: 100, uri: nil)
     static var commands: [String] = []
@@ -54,8 +66,15 @@ enum RendererError: Error { case seekUnavailable(Int), soap(Int, String) }
         try await device(at: location.url)
     }
     static func device(at url: URL) async throws -> RendererDevice {
-        guard online, url == endpoint else { throw URLError(.notConnectedToInternet) }
+        if addressTimeout { throw URLError(.timedOut) }
+        guard online, url == endpoint || url == addressedReceiver?.descriptionURL else { throw URLError(.notConnectedToInternet) }
         addressedChecks += 1
+        if holdNextVerification {
+            holdNextVerification = false
+            // Model a receiver lookup that finishes even after its caller cancels.
+            await withCheckedContinuation { heldVerification = $0 }
+            heldVerification = nil
+        }
         return addressedReceiver ?? receiver
     }
     static func protocols(_ device: RendererDevice) async throws -> String { "http-get:*:video/mp4:*" }

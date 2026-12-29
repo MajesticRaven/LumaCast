@@ -8,6 +8,7 @@ app="$scratch/PowerChecks.app"
 binary="$app/Contents/MacOS/PowerChecks"
 sources="$root/Sources/TVStream"
 swiftc -swift-version 5 -D LUMACAST_MEDIA_TEST -module-cache-path "${CLANG_MODULE_CACHE_PATH:-${TMPDIR:-/tmp}/lumacast-swift-cache}" \
+    "$sources/Diagnostics"/*.swift \
     "$sources/Localization/InterfaceLanguage.swift" \
     "$sources/App/LumaCastDelegate.swift" "$sources/App/AppAppearance.swift" \
     "$sources/Library"/*.swift "$sources/Library/Monitoring"/*.swift "$sources/Playback"/*.swift \

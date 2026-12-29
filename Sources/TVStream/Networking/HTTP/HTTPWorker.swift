@@ -15,6 +15,7 @@ final class HTTPWorker: @unchecked Sendable {
     private var receivedMediaRequest = false
     private var publishedURL: URL?
     private var lastMediaSend: DispatchTime?
+    private let transferClock: @Sendable () -> DispatchTime
     private var loggedFailure = false
     private var loggedTimeStart = false
     private var loggedTimeSeek = false
@@ -23,6 +24,10 @@ final class HTTPWorker: @unchecked Sendable {
     private static let idleSeconds = 5
     private static let maxHeaderBytes = 16 * 1024
     private static let headerEnd = Data([13, 10, 13, 10])
+    init(transferClock: @escaping @Sendable () -> DispatchTime) {
+        self.transferClock = transferClock
+    }
+
     private final class Peer {
         let connection: NWConnection
         let timer: DispatchSourceTimer
@@ -59,7 +64,7 @@ final class HTTPWorker: @unchecked Sendable {
 
     func hasRecentMediaTransfer(at url: URL, within interval: TimeInterval) -> Bool {
         guard url == publishedURL, let lastMediaSend, interval >= 0 else { return false }
-        let elapsed = DispatchTime.now().uptimeNanoseconds - lastMediaSend.uptimeNanoseconds
+        let elapsed = transferClock().uptimeNanoseconds - lastMediaSend.uptimeNanoseconds
         return Double(elapsed) / 1_000_000_000 <= interval
     }
 
@@ -354,7 +359,7 @@ final class HTTPWorker: @unchecked Sendable {
                 guard let self, self.connections[ObjectIdentifier(connection)] != nil else { return }
                 if error != nil { self.finish(connection); return }
                 if self.lastMediaSend == nil { Self.log.info("First video bytes sent on the media connection") }
-                self.lastMediaSend = .now()
+                self.lastMediaSend = self.transferClock()
                 transfer.sending = false
                 if final { transfer.completion() } else { self.pump(transfer) }
             })
@@ -374,9 +379,10 @@ final class HTTPWorker: @unchecked Sendable {
                     transfer.offset += Int64(data.count)
                     transfer.unread -= Int64(data.count)
                     self.pump(transfer)
-                case .failure:
+                case .failure(let error):
                     if !self.loggedFailure {
                         self.loggedFailure = true
+                        RuntimeLog.shared.record("http.read", code: (error as NSError).code)
                         Self.log.error("Could not read the published video for the media connection")
                     }
                     self.finish(connection)

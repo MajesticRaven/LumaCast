@@ -294,6 +294,7 @@ enum MediaTools {
         let result: Any
         do { result = try JSONSerialization.jsonObject(with: data) }
         catch {
+            RuntimeLog.shared.record("media.metadata.decode", code: (error as NSError).code)
             log.error("Could not decode media metadata: \(error.localizedDescription, privacy: .private)")
             throw MediaFailure(L10n.text("Could not read the file details."))
         }

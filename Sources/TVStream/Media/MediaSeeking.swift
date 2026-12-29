@@ -112,7 +112,7 @@ extension MediaTools {
             // Stream copies approximate the original bit rate. VBR and the keyframe
             // before the requested time can change the actual size; check as it grows.
             let fraction = max(0, 1 - inputSeek / length)
-            let estimatedBytes = Int64(clamping: UInt64(Double(max(0, fileSize)) * fraction))
+            let estimatedBytes = EncodingDiskSpace.estimate(source: Int64(fileSize), fraction: fraction)
             let remaining = max(1, length - inputSeek)
             let index = movieIndexReservation(duration: remaining, video: input.videoStreamCount, audio: input.audioTracks.count,
                                              subtitles: input.subtitleTracks.count, mediaBytes: estimatedBytes)

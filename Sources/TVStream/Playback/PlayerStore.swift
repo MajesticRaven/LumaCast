@@ -18,7 +18,7 @@ final class PlaybackClock: ObservableObject {
 
 @MainActor
 final class PlayerStore: ObservableObject {
-    static let rootQueue = UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+    nonisolated static let rootQueue = UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
     @Published var folders: [SeriesFolder] = []
     @Published var folderPlaybackSettings: [UUID: FolderPlaybackSettings] = [:]
     @Published var selectedFolderID: UUID?
@@ -31,6 +31,7 @@ final class PlayerStore: ObservableObject {
         _modify {
             objectWillChange.send()
             defer { validateNextEpisodeCountdown() }
+            queueRevision &+= 1
             yield &queueStorage
         }
     }
@@ -52,6 +53,10 @@ final class PlayerStore: ObservableObject {
     var relocationProbe: SeriesDirectoryMonitor?
     var relocationToken: UUID?
     var linkedMoves = LinkedMoveHistory()
+    var linkedByIdentity: [String: Set<UUID>] = [:]
+    var indexedRoots = Set<UUID>()
+    var trackRevisions: [UUID: Int] = [:]
+    var trackCache: [UUID: CachedTracks] = [:]
     @Published var libraryColumnVisibility = "all" {
         didSet { if oldValue != libraryColumnVisibility { scheduleSave() } }
     }
@@ -69,16 +74,18 @@ final class PlayerStore: ObservableObject {
     // clock and saved positions update much more frequently than the queue.
     var queueDisplayRevision = 0
     var queueMetadataRevision = 0
-    @Published var selection: UUID? {
-        didSet {
-            if oldValue != selection {
-                savedSelections[displayedQueue] = selection
-                if !restoring {
-                    if let selection { failedProbeIDs.remove(selection) }
-                    updateMetadataRequests()
-                }
-                scheduleSave()
-            }
+    @Published private var storedSelection: UUID?
+    var selection: UUID? {
+        get { storedSelection }
+        set {
+            guard restoring || canEditLibrary, newValue != storedSelection else { return }
+            storedSelection = newValue
+            savedSelections[displayedQueue] = newValue
+            guard !restoring else { return }
+            selectedProbeError = nil
+            if let newValue { failedProbeIDs.remove(newValue) }
+            updateMetadataRequests()
+            scheduleSave()
         }
     }
     @Published var currentID: UUID?
@@ -118,16 +125,28 @@ final class PlayerStore: ObservableObject {
     var preparingResumeSeek = false
     @Published var requiresTakeover = false
     @Published var canRestartFromBeginning = false
+    @Published var restartRequest: StartRequest?
+    var canRestartStream: Bool { restartRequest != nil }
+    var playbackUptime: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     @Published var positionBeforeRemoteRewind: Double?
     @Published var nextEpisodeCountdown: NextEpisode?
     var nextEpisodeTask: Task<Void, Never>?
-    @Published var preferences = PlaybackPreferences() {
-        didSet {
-            guard !restoring, preferences != oldValue else { return }
-            if preferences.subtitleLanguage != oldValue.subtitleLanguage { subtitleLanguagePreferenceChanged() }
-            if preferences.nextEpisode != oldValue.nextEpisode { updateNextEpisodeMode() }
+    @Published private var storedPreferences = PlaybackPreferences()
+    var preferences: PlaybackPreferences {
+        get { storedPreferences }
+        set {
+            guard restoring || canEditLibrary, newValue != storedPreferences else { return }
+            let previous = storedPreferences
+            storedPreferences = newValue
+            guard !restoring else { return }
+            if newValue.subtitleLanguage != previous.subtitleLanguage { subtitleLanguagePreferenceChanged() }
+            if newValue.nextEpisode != previous.nextEpisode { updateNextEpisodeMode() }
             scheduleSave()
         }
+    }
+
+    var keepAwakeMode: AnyPublisher<KeepAwakeMode, Never> {
+        $storedPreferences.map(\.keepAwake).removeDuplicates().eraseToAnyPublisher()
     }
 
     // Interpolate only for a visible transport view. Persistence always uses the receiver's clock.
@@ -164,6 +183,7 @@ final class PlayerStore: ObservableObject {
         var explicitResume = false
         var samsungCompatibilityCopy = false
         var changingSubtitles = false
+        var restartingStream = false
         var fromBeginning = false
         // An automatic retry can change its container while preserving the original Play choice.
         var requestedRemuxBeforeRetry: Bool?
@@ -173,9 +193,12 @@ final class PlayerStore: ObservableObject {
     var generation = 0
     var commandTail: Task<Void, Never>?
     var commandJob: Task<Void, Never>?
+    var skipPreparationTimeout: Duration = .seconds(90)
+    var skipDeadline: Task<Void, Never>?
     var polling: Task<Void, Never>?
     var recovery: Task<Void, Never>?
     var expiry: Task<Void, Never>?
+    var discoveryID: UUID?
     var discovery: Task<Void, Never>?
     var nextDiscovery: Task<Void, Never>?
     var devicePickerVisible = false
@@ -189,11 +212,20 @@ final class PlayerStore: ObservableObject {
     var visibleProbeIDs: [UUID] = []
     var settlingViewport: Task<Void, Never>?
     var failedProbeIDs: Set<UUID> = []
+    @Published var selectedProbeError: (id: UUID, reason: String)?
+    @Published var importReport: QueueImporter.Report?
+    @Published var partialListings: [UUID: PartialListing] = [:]
+    var latestImportID: UUID?
+    var failedLinkURL: URL?
+    var finderLookup: Task<Void, Never>?
+    var finderIndex: FinderIndex?
+    var queueRevision = 0
     var activeProbe: UUID?
     var activeProbeReadsDetails = false
     var probeGeneration = 0
     var imports: [UUID: (queue: UUID, work: Task<Void, Never>)] = [:]
     var latestFinderOpen: UUID?
+    var pendingFinderOpen: (files: [URL], directories: [URL])?
     var loadingRequest: StartRequest?
     var pendingTakeover: Takeover?
     var pendingStart: StartRequest?
@@ -212,19 +244,54 @@ final class PlayerStore: ObservableObject {
     var libraryRevision: UUID?
     var needsSnapshot = false
     var shuttingDown = false
-    var restoring = true
+    @Published var restoring = true
+    // A temporary writer lock still allows local edits. Recovery and future
+    // formats expose a preview only, including through scene commands.
+    var canEditLibrary: Bool {
+        !restoring && !shuttingDown && !persistence.inUseByAnotherInstance &&
+            !persistence.recoveryPending && !persistence.incompatible
+    }
+    @Published var libraryWarning: String?
+    var restoreTask: Task<Void, Never>?
+    var saveSequence = 0
+    var recoverySaving = false
+    var lastSaveFailed = false
     var protocolLists: [String: String] = [:]
     let persistence: LibraryPersistence
 
-    init(libraryURL: URL? = nil) {
-        persistence = LibraryPersistence(url: libraryURL)
+    init(libraryURL: URL? = nil, restoreInBackground: Bool = false,
+         beforeLibraryWrite: LibraryPersistence.WriteCheck? = nil) {
+        persistence = LibraryPersistence(url: libraryURL, beforeWrite: beforeLibraryWrite)
         linkedMoves.didExpire = { [weak self] ids in
             guard let self else { return }
             persistence.forgetHistory(ids)
             scheduleSave()
         }
-        let cleanOldHistory = restore()
+        if restoreInBackground && !persistence.inUseByAnotherInstance {
+            restoreTask = Task { [weak self, persistence] in
+                let result = await Task.detached(priority: .userInitiated) { Self.loadLibrary(persistence) }.value
+                guard let self, !shuttingDown else { return }
+                finishRestoring(result)
+            }
+        } else {
+            finishRestoring(Self.loadLibrary(persistence))
+        }
+    }
+
+    private func finishRestoring(_ loaded: RestoredLibrary) {
+        let cleanOldHistory = restore(loaded)
         restoring = false
+        restoreTask = nil
+        guard !persistence.recoveryPending, !persistence.incompatible else {
+            // Merely previewing a read-only document creates no unsaved user edits.
+            needsSnapshot = false
+            return
+        }
+        startLibraryObservers(cleanOldHistory: cleanOldHistory)
+        resumeFinderOpen()
+    }
+
+    func startLibraryObservers(cleanOldHistory: Bool) {
         updateManualFileMonitoring()
         if cleanOldHistory, persistence.canSave { scheduleSave() }
         if let selection { requestMetadata(for: selection) }
@@ -237,6 +304,7 @@ final class PlayerStore: ObservableObject {
     func invalidate() -> Int {
         generation += 1
         cancelNextEpisode()
+        stopWatchingSkip()
         commandJob?.cancel()
         polling?.cancel()
         positionSampleTime = nil
@@ -247,6 +315,7 @@ final class PlayerStore: ObservableObject {
         pendingTakeover = nil
         requiresTakeover = false
         canRestartFromBeginning = false
+        restartRequest = nil
         preparationProgress = nil
         canCancelPreparation = false
         preparingResumeSeek = false
@@ -285,7 +354,10 @@ final class PlayerStore: ObservableObject {
                     persist()
                 }
             }
-            do { try await UPnP.stop(old.device) }
+            do {
+                try await verifyTarget(old.device)
+                try await UPnP.stop(old.device)
+            }
             catch { return false }
         }
         guard creditEnding, !shuttingDown, old.isInWatchedEnding(state),
@@ -332,7 +404,17 @@ final class PlayerStore: ObservableObject {
         var errorDescription: String? { detail }
     }
 
-    static func failureMessage(_ error: Error, fallback: String) -> String {
+    static func logPlaybackError(_ error: Error, event: StaticString, file: StaticString = #fileID, line: UInt = #line) {
+        let renderer = error as? RendererError
+        guard !(error is CancellationError), (error as? URLError)?.code != .cancelled,
+              renderer?.isCancellation != true else { return }
+        let code = renderer?.diagnosticCode ?? (error as NSError).code
+        RuntimeLog.shared.record(event, code: code, file: file, line: line)
+    }
+
+    static func failureMessage(_ error: Error, fallback: String, event: StaticString = "playback.failure",
+                               file: StaticString = #fileID, line: UInt = #line) -> String {
+        logPlaybackError(error, event: event, file: file, line: line)
         Self.log.error("\(fallback, privacy: .public) \(String(reflecting: error), privacy: .private)")
         guard let detail = (error as? LocalizedError)?.errorDescription, !detail.isEmpty else { return fallback }
         return detail
@@ -369,12 +451,13 @@ final class PlayerStore: ObservableObject {
         if !alive(ticket) { throw CancellationError() }
     }
 
-    func shutdown() {
+    func shutdown(discardChanges: Bool = false) {
         guard !shuttingDown else { return }
         shuttingDown = true
         setStreamingActivity(false)
         for check in subtitleChecks.values { check.cancel() }
         subtitleChecks.removeAll()
+        finderLookup?.cancel()
         for job in imports.values { job.work.cancel() }
         imports.removeAll()
         capabilitiesRequest?.cancel()
@@ -392,7 +475,14 @@ final class PlayerStore: ObservableObject {
         hosted?.server.stop()
         hosted = nil
         recentPreparation.clear()
-        if needsSnapshot { persist() }
-        persistence.finishAndUnlock()
+        if needsSnapshot && !discardChanges { persist() }
+        if let restoreTask {
+            Task { [persistence] in
+                await restoreTask.value
+                persistence.finishAndUnlock()
+            }
+        } else {
+            persistence.finishAndUnlock()
+        }
     }
 }

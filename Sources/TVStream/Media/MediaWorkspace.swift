@@ -21,6 +21,7 @@ extension MediaTools {
             }
         }
         guard let tool = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0.path) }) else {
+            RuntimeLog.shared.record("media.tool.missing")
             log.error("Missing media executable: \(name, privacy: .public)")
             throw MediaFailure(L10n.text("A video processing component is missing. Reinstall LumaCast."))
         }

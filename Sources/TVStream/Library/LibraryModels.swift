@@ -3,6 +3,7 @@ import Foundation
 struct SubtitleAttachment: Codable {
     var url: URL
     var bookmark: Data?
+    var revision: String?
     // Decoding restores the path, but the live security grant must be reopened on use.
     var needsBookmarkResolution = true
     private enum CodingKeys: String, CodingKey { case url, bookmark }
@@ -54,6 +55,8 @@ struct QueueItem: Identifiable {
     var title: String { url.deletingPathExtension().lastPathComponent }
     // The list can read a duration without loading tracks or decoding HDR frames.
     // Invalidating the full metadata also invalidates this lighter result.
+    enum Availability { case available, missing, offline }
+    var availability = Availability.available
     var listDuration: Double? = nil
     var info: MediaInfo? {
         didSet { listDuration = nil }

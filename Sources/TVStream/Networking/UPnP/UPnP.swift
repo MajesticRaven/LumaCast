@@ -167,6 +167,7 @@ enum UPnP {
             _ = try await control("SetAVTransportURI", device, [("CurrentURI", url.absoluteString), ("CurrentURIMetaData", didl)])
         } catch RendererError.soap(let code, _) where code == 402 || code == 714 {
             // Some renderers accept the file only after probing the URL themselves.
+            try await verifyTransport(device)
             _ = try await control("SetAVTransportURI", device, [("CurrentURI", url.absoluteString), ("CurrentURIMetaData", "")])
         }
     }
@@ -204,6 +205,7 @@ enum UPnP {
             }
             try Task.checkCancellation()
             let previous = try await ownedPosition()
+            try await verifyTransport(device)
             do {
                 _ = try await control("Seek", device, [("Unit", unit), ("Target", target)])
             } catch RendererError.soap(let code, _) where [401, 501, 701, 710, 711].contains(code) {
@@ -225,6 +227,14 @@ enum UPnP {
             lastRejection = 0
         }
         throw RendererError.seekUnavailable(lastRejection)
+    }
+
+    private static func verifyTransport(_ target: RendererDevice) async throws {
+        let current = try await device(at: target.location)
+        try Task.checkCancellation()
+        guard current.id == target.id, current.controlURL == target.controlURL else {
+            throw RendererError.invalid(L10n.text("A different TV is responding at the previous address."))
+        }
     }
 
     private static func control(_ name: String, _ device: RendererDevice, _ args: [(String, String)] = []) async throws -> XMLNode {

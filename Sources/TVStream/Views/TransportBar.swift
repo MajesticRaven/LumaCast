@@ -31,6 +31,7 @@ struct TransportBar: View {
     @ObservedObject var store: PlayerStore
     let showDevices: (UUID?) -> Void
     @ViewState private var showingError = false
+    @ObservedObject private var inactivity = ToolCommand.Inactivity.shared
 
     private var stateLabel: String {
         switch store.phase {
@@ -121,10 +122,19 @@ struct TransportBar: View {
                 ProgressView(value: max(0, min(1, progress))).progressViewStyle(.linear)
                     .accessibilityLabel(L10n.text("Preparation progress"))
             }
+            if inactivity.stalled != nil && store.canCancelPreparation {
+                HStack {
+                    Text(L10n.text("Video preparation has stopped making progress.")).font(.caption)
+                    Button(L10n.text("Keep Waiting")) { inactivity.wait() }
+                }
+            }
             if store.canCancelPreparation {
                 Button(L10n.text("Cancel preparation")) { store.cancelPreparation() }
                     .buttonStyle(.bordered).controlSize(.small)
                     .accessibilityIdentifier("cancel-video-preparation")
+            }
+            if store.canRestartStream {
+                Button(L10n.text("Restart stream")) { store.restartStream() }.controlSize(.small)
             }
             if store.phase == .awaitingDevice || store.canRestartFromBeginning {
                 HStack {

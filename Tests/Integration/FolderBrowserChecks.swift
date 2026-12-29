@@ -176,6 +176,8 @@ struct FolderBrowserChecks {
             let index = menu.indexOfItem(withTitle: title)
             guard index >= 0 else { throw Failure("Missing \(title) in \(identifier)") }
             menu.performActionForItem(at: index)
+            await Task.yield()
+            window.displayIfNeeded()
         }
         let original = store.preferences
         let appearance = AppearanceSettings(defaults: UserDefaults(suiteName: UUID().uuidString)!)
@@ -194,9 +196,18 @@ struct FolderBrowserChecks {
         guard preferences.subtitleLanguage == "uk", preferences.resumeRewind == .tenSeconds,
               preferences.nextEpisode == .afterCountdown, preferences.watchedRule == .lastTwoMinutes,
               preferences.keepAwake == .system else { throw Failure("Global settings did not retain all five choices") }
+        let reportURL = Bundle.main.resourceURL!.appendingPathComponent("LumaCastBuild.plist")
+        let report = try PropertyListDecoder().decode([String: String].self, from: Data(contentsOf: reportURL))
+        let diagnostics = try await wait("Missing build diagnostics") {
+            element(in: global, role: .staticText, identifier: "build-diagnostics")
+        }
+        let text = (diagnostics as? any NSAccessibilityProtocol)?.accessibilityValue() as? String ?? ""
+        guard report.count >= 8, report.values.allSatisfy({ text.contains($0) }) else {
+            throw Failure("Settings omitted a build revision, source or tool diagnostic")
+        }
         global.orderOut(nil)
 
-        let local = mount(FolderPlaybackSettingsView(store: store, queue: folder, name: "Folder A"), width: 510, height: 230)
+        let local = mount(FolderPlaybackSettingsView(store: store, queue: folder, name: "Folder A"), width: 510, height: 360)
         defer { local.close() }
         local.makeKeyAndOrderFront(nil)
         local.displayIfNeeded()
@@ -213,7 +224,37 @@ struct FolderBrowserChecks {
         guard store.folderPlaybackSettings[folder] == FolderPlaybackSettings(audioTrack: FolderTrack(english)) else {
             throw Failure("Folder settings did not return to inherited values independently")
         }
-        print("PASS native settings menus, global choices, independent folder overrides and inheritance")
+        // A failed read is not proof that the user's saved choice is missing.
+        let broken = root.appendingPathComponent("Damaged.mkv")
+        try Data([0]).write(to: broken)
+        defer { try? FileManager.default.removeItem(at: broken) }
+        store.add([broken])
+        let retry = try await wait("Missing Retry after failed folder scan") {
+            element(in: local, role: .button, title: L10n.text("Retry"))
+        }
+        local.displayIfNeeded()
+        let menu = try await wait("Missing audio menu after failed scan") {
+            element(in: local, role: .popUpButton, identifier: "folder-audio-language")
+                ?? element(in: local, role: .menuButton, identifier: "folder-audio-language")
+        }
+        // A SwiftUI AccessibilityNode can expose the AppKit selector without
+        // declaring NSAccessibilityProtocol conformance.
+        let selector = NSSelectorFromString("accessibilityValue")
+        guard let node = menu as? NSObject, node.responds(to: selector) else { throw Failure("Missing track value") }
+        let saved = node.perform(selector)?.takeUnretainedValue() as? String
+        guard saved == "Английский", store.folderPlaybackSettings[folder]?.audioTrack == FolderTrack(english) else {
+            throw Failure("Expected saved track name, value=\(saved ?? "nil") type=\(type(of: menu))")
+        }
+        try Data(contentsOf: root.appendingPathComponent("Settings 1.mkv")).write(to: broken, options: .atomic)
+        guard retry.accessibilityPerformPress?() == true else { throw Failure("Could not activate track retry") }
+        _ = try await wait("Folder retry did not recover") {
+            store.trackCache[store.items.last!.id] != nil && element(in: local, role: .button, title: L10n.text("Retry")) == nil ? true : nil
+        }
+        local.displayIfNeeded()
+        try await Task.sleep(for: .milliseconds(200))
+        try await choose(in: local, "folder-audio-language", "Английский", titles: ["Авто", "Английский"])
+        print("PASS native settings menus, build diagnostics, independent overrides, inheritance and named-track retry")
+        fflush(stdout)
     }
 
     static func browseButton(in view: NSView?) -> NSButton? {
@@ -393,7 +434,7 @@ struct FolderBrowserChecks {
         application.setActivationPolicy(.accessory)
         application.finishLaunching()
         // SwiftUI populates its accessibility tree on demand. Enable it for this process only.
-        application.accessibilitySetValue(true, forAttribute: .init(rawValue: "AXEnhancedUserInterface"))
+        AXUIElementSetAttributeValue(AXUIElementCreateApplication(getpid()), "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
         Task { @MainActor in
             do {
                 try await run(in: URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true))

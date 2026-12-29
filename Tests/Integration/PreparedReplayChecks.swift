@@ -63,13 +63,15 @@ extension SessionChecks {
         try expect(withUpdatedSRT != withSRT, "reject changed subtitle contents at the same path")
         if let film = store.hosted {
             let tooSmall = RecentPreparation(byteLimit: 1)
-            tooSmall.remember(film)
-            try expect(tooSmall.take(for: film.source.preparationSettings, device: film.device) == nil, "size limit")
+            _ = await tooSmall.remember(film)?.value
+            let oversize = await tooSmall.take(for: film.source.preparationSettings, device: film.device)
+            try expect(oversize == nil, "size limit")
             let shortLived = RecentPreparation(lifetime: .milliseconds(10))
-            shortLived.remember(film)
+            _ = await shortLived.remember(film)?.value
             try await Task.sleep(for: .milliseconds(60))
-            try expect(shortLived.take(for: film.source.preparationSettings, device: film.device) == nil, "cache expires while idle")
-            try checkPreparedCopyCapacity(film)
+            let expired = await shortLived.take(for: film.source.preparationSettings, device: film.device)
+            try expect(expired == nil, "cache expires while idle")
+            try await checkPreparedCopyCapacity(film)
         }
         await stop()
         store.shutdown()
@@ -78,7 +80,7 @@ extension SessionChecks {
         try await checkFallbackReplay(in: root)
     }
 
-    private static func checkPreparedCopyCapacity(_ film: HostedFilm) throws {
+    private static func checkPreparedCopyCapacity(_ film: HostedFilm) async throws {
         var freeBytes: Int64 = .max
         let cache = RecentPreparation(availableDiskBytes: { _ in freeBytes })
         let settings = film.source.preparationSettings
@@ -93,20 +95,24 @@ extension SessionChecks {
         let gib: UInt64 = 1_024 * 1_024 * 1_024
         try sparse.truncate(atOffset: 4 * gib + gib / 2)
         film.source.preparedRevision = try MediaTools.fileRevision(output)
-        cache.remember(film)
-        try expect(cache.take(for: settings, device: film.device) === film.source, "reuse a 4.5 GiB episode")
+        _ = await cache.remember(film)?.value
+        let retained = await cache.take(for: settings, device: film.device)
+        try expect(retained === film.source, "reuse a 4.5 GiB episode")
         freeBytes = 0
-        cache.remember(film)
+        _ = await cache.remember(film)?.value
         freeBytes = .max
-        try expect(cache.take(for: settings, device: film.device) == nil, "low disk space prevents retention")
-        cache.remember(film)
+        let rejected = await cache.take(for: settings, device: film.device)
+        try expect(rejected == nil, "low disk space prevents retention")
+        _ = await cache.remember(film)?.value
         freeBytes = 0
-        try expect(cache.take(for: settings, device: film.device) == nil, "falling free space evicts a retained episode")
+        let evicted = await cache.take(for: settings, device: film.device)
+        try expect(evicted == nil, "falling free space evicts a retained episode")
         freeBytes = .max
         try sparse.truncate(atOffset: 6 * gib + 1)
         film.source.preparedRevision = try MediaTools.fileRevision(output)
-        cache.remember(film)
-        try expect(cache.take(for: settings, device: film.device) == nil, "copies over 6 GiB are released")
+        _ = await cache.remember(film)?.value
+        let oversized = await cache.take(for: settings, device: film.device)
+        try expect(oversized == nil, "copies over 6 GiB are released")
     }
 
     private static func checkFallbackReplay(in root: URL) async throws {
