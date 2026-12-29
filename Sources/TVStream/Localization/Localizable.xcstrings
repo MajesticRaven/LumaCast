@@ -333,6 +333,34 @@
         }
       }
     },
+    "Added %lld videos.": {
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Added %lld video."
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Added %lld videos."
+                }
+              }
+            }
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Добавлено видео — %lld."
+          }
+        }
+      }
+    },
     "After 10 seconds": {
       "localizations": {
         "en": {
@@ -1853,6 +1881,38 @@
         }
       }
     },
+    "Couldn’t read this video. Check the file and its permissions.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t read this video. Check the file and its permissions."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Не удалось прочитать видео. Проверьте файл и права доступа к нему."
+          }
+        }
+      }
+    },
+    "Couldn’t read tracks from “%@”.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t read tracks from “%@”."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Не удалось прочитать дорожки из файла «%@»."
+          }
+        }
+      }
+    },
     "Couldn’t reconnect to the TV.": {
       "localizations": {
         "en": {
@@ -1913,6 +1973,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "Не удалось продолжить с сохранённого места."
+          }
+        }
+      }
+    },
+    "The library was saved, but an obsolete playback checkpoint couldn’t be removed.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The library was saved, but an obsolete playback checkpoint couldn’t be removed."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Медиатека сохранена, но удалить устаревшую отметку позиции воспроизведения не удалось."
           }
         }
       }
@@ -2061,6 +2137,22 @@
         }
       }
     },
+    "Dismiss": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dismiss"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Закрыть"
+          }
+        }
+      }
+    },
     "Down": {
       "localizations": {
         "en": {
@@ -2105,6 +2197,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "Перетащить видео"
+          }
+        }
+      }
+    },
+    "Duplicates": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Duplicates"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Повторы"
           }
         }
       }
@@ -2493,6 +2601,22 @@
         }
       }
     },
+    "Free up disk space. About %@ is needed including the reserve. Available space is %@.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Free up disk space. About %@ is needed including the reserve. Available space is %@."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "На диске недостаточно места. С учётом резерва нужно около %@. Доступно %@."
+          }
+        }
+      }
+    },
     "From 0:00 to %@": {
       "localizations": {
         "en": {
@@ -2697,6 +2821,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "Перейти ко времени… (⌘J)"
+          }
+        }
+      }
+    },
+    "Keep Waiting": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keep Waiting"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Подождать ещё"
           }
         }
       }
@@ -3101,6 +3241,22 @@
         }
       }
     },
+    "Missing": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Missing"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Не найдены"
+          }
+        }
+      }
+    },
     "More video actions": {
       "localizations": {
         "en": {
@@ -3405,6 +3561,22 @@
         }
       }
     },
+    "No readable videos out of %lld. Backup contains %lld videos. Linked folders: %lld.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No readable videos out of %lld. Backup contains %lld videos. Linked folders: %lld."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Не удалось прочитать ни одной из %lld записей. В резервной копии видео — %lld, связанных папок — %lld."
+          }
+        }
+      }
+    },
     "No video selected": {
       "localizations": {
         "en": {
@@ -3497,6 +3669,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "Откройте образ ISO в Finder и выберите видеофайл внутри."
+          }
+        }
+      }
+    },
+    "Opening library…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Opening library…"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Открытие медиатеки…"
           }
         }
       }
@@ -3997,6 +4185,22 @@
         }
       }
     },
+    "Quit Without Saving": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Quit Without Saving"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Выйти без сохранения"
+          }
+        }
+      }
+    },
     "Quit and reopen LumaCast to apply the interface language.": {
       "localizations": {
         "en": {
@@ -4253,6 +4457,22 @@
         }
       }
     },
+    "Restart stream": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Restart stream"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Перезапустить поток"
+          }
+        }
+      }
+    },
     "Restore the folder from the Trash first.": {
       "localizations": {
         "en": {
@@ -4313,6 +4533,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "Продолжить «%@» с %@"
+          }
+        }
+      }
+    },
+    "Retry": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Retry"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Повторить"
           }
         }
       }
@@ -4589,6 +4825,22 @@
         }
       }
     },
+    "Stay": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stay"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Остаться"
+          }
+        }
+      }
+    },
     "Stop": {
       "localizations": {
         "en": {
@@ -4681,6 +4933,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "Субтитры"
+          }
+        }
+      }
+    },
+    "Subtitles updated.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Subtitles updated."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Субтитры обновлены."
           }
         }
       }
@@ -5149,6 +5417,22 @@
         }
       }
     },
+    "The TV stopped reading the video. Restart playback or check the connection.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The TV stopped reading the video. Restart playback or check the connection."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Телевизор перестал читать видео. Перезапустите воспроизведение или проверьте соединение."
+          }
+        }
+      }
+    },
     "The TV stopped requesting the video. Your playback position was saved.": {
       "localizations": {
         "en": {
@@ -5389,6 +5673,22 @@
         }
       }
     },
+    "The file is missing.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The file is missing."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Файл не найден."
+          }
+        }
+      }
+    },
     "The file was not found. Check its location in Finder.": {
       "localizations": {
         "en": {
@@ -5465,6 +5765,38 @@
           "stringUnit": {
             "state": "translated",
             "value": "Папка и её подпапки исчезнут из медиатеки вместе с историей просмотра. Файлы останутся на Mac."
+          }
+        }
+      }
+    },
+    "The latest library changes haven’t been saved.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The latest library changes haven’t been saved."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Последние изменения медиатеки не сохранены."
+          }
+        }
+      }
+    },
+    "The library changed or is still locked. Check permissions and reopen it before saving.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The library changed or is still locked. Check permissions and reopen it before saving."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Медиатека изменилась или по-прежнему заблокирована. Проверьте права доступа и откройте её заново перед сохранением."
           }
         }
       }
@@ -5789,6 +6121,22 @@
         }
       }
     },
+    "The video header is missing or damaged. Finish downloading the file or choose another copy.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The video header is missing or damaged. Finish downloading the file or choose another copy."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Начало видеофайла отсутствует или повреждено. Докачайте файл или выберите другую копию."
+          }
+        }
+      }
+    },
     "The video on the TV changed during the seek.": {
       "localizations": {
         "en": {
@@ -5817,6 +6165,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "В папке нет общих дорожек."
+          }
+        }
+      }
+    },
+    "The volume is offline or inaccessible.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The volume is offline or inaccessible."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Диск отключён или недоступен."
           }
         }
       }
@@ -5993,6 +6357,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "Предполагаемый режим. Точный режим можно посмотреть на телевизоре."
+          }
+        }
+      }
+    },
+    "This library requires a newer version of LumaCast. Saving is disabled.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This library requires a newer version of LumaCast. Saving is disabled."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Для этой медиатеки нужна более новая версия LumaCast. Сохранение отключено."
           }
         }
       }
@@ -6205,6 +6585,38 @@
         }
       }
     },
+    "Unreadable": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unreadable"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Нет доступа"
+          }
+        }
+      }
+    },
+    "Unsupported": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unsupported"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Неподдерживаемые файлы"
+          }
+        }
+      }
+    },
     "Unwatched only": {
       "localizations": {
         "en": {
@@ -6237,6 +6649,22 @@
         }
       }
     },
+    "Use Backup": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Use Backup"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Восстановить из копии"
+          }
+        }
+      }
+    },
     "Video codec": {
       "localizations": {
         "en": {
@@ -6249,6 +6677,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "Видеокодек"
+          }
+        }
+      }
+    },
+    "Video preparation has stopped making progress.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Video preparation has stopped making progress."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Подготовка видео приостановилась."
           }
         }
       }

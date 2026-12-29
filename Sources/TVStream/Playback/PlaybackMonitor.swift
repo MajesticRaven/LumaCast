@@ -101,8 +101,17 @@ extension PlayerStore {
             positionBeforeRemoteRewind = confirmedPosition
         }
         record(time)
-        if accepted { confirmPlayback(of: film) }
+        if accepted {
+            confirmPlayback(of: film)
+            confirmSubtitleUpdate(film)
+        }
         return time
+    }
+
+    func confirmSubtitleUpdate(_ film: HostedFilm) {
+        guard film.pendingSubtitleConfirmation, hosted === film, film.playbackConfirmed else { return }
+        film.pendingSubtitleConfirmation = false
+        if film.prepared.subtitleNotice == nil { message = L10n.text("Subtitles updated.") }
     }
 
     func confirmPlayback(of film: HostedFilm) {
@@ -157,7 +166,7 @@ extension PlayerStore {
             var lastPlayingTime: Double?
             var observingStopped = false
             var sawActiveTransport = false
-            var lastMovement = ProcessInfo.processInfo.systemUptime
+            var lastMovement = playbackUptime()
             var lastRouteCheck = lastMovement
             var cadence = ReceiverPollCadence()
             var receiverError = ReceiverErrorObservation()
@@ -171,7 +180,7 @@ extension PlayerStore {
                     }
                     let isOurs = owns(snapshot, film)
                     if !isOurs { sawActiveTransport = false }
-                    let now = ProcessInfo.processInfo.systemUptime
+                    let now = playbackUptime()
                     if let started = film.startupTime, now - started > 20 { film.startupTime = nil }
                     if isOurs && !snapshot.playbackError && (snapshot.position ?? 0) > 0 { film.startupTime = nil }
                     if isOurs {
@@ -325,7 +334,15 @@ extension PlayerStore {
                     switch snapshot.state {
                     case "PLAYING":
                         wantsPlay = true
-                        nextPhase = lastPlayingTime != nil && now - lastMovement >= 4 ? .buffering : .playing
+                        if now - lastMovement >= 20, !film.server.hasRecentMediaTransfer(at: film.url, within: 20) {
+                            RuntimeLog.shared.record("playback.stalled")
+                            phase = .failed
+                            position = confirmedPosition
+                            offerStreamRestart(film)
+                            message = L10n.text("The TV stopped reading the video. Restart playback or check the connection.")
+                            return
+                        }
+                        nextPhase = now - lastMovement >= 4 ? .buffering : .playing
                     case "PAUSED_PLAYBACK":
                         wantsPlay = false
                         nextPhase = .paused
@@ -360,6 +377,7 @@ extension PlayerStore {
                     if position != confirmedPosition { position = confirmedPosition }
                     missed += 1
                     if missed >= 2 {
+                        Self.logPlaybackError(error, event: "tv.status")
                         if observingStopped && !film.server.hasRecentMediaTransfer(at: film.url, within: 8) {
                             waitForDevice(L10n.text("The connection to the TV was lost. Select a TV to continue."))
                         } else {
@@ -374,6 +392,7 @@ extension PlayerStore {
     }
 
     private func playbackFailed(_ film: HostedFilm) {
+        RuntimeLog.shared.record("playback.interrupted")
         position = confirmedPosition
         film.server.revoke()
         hosted = nil
@@ -392,6 +411,7 @@ extension PlayerStore {
         if !reachable {
             let recoveryTicket = invalidate()
             if phase == .reconnecting {
+                RuntimeLog.shared.record("tv.unreachable")
                 waitForDevice(L10n.text("Couldn’t restore streaming. Check your network connection and select the TV again."))
                 return
             }
@@ -400,6 +420,7 @@ extension PlayerStore {
         }
         film.startupTime = nil
         let codec = asset.info?.videoCodec ?? "unknown"
+        RuntimeLog.shared.record("playback.no-first-frame")
         Self.log.error("renderer ended before first frame: codec=\(codec, privacy: .public) MIME=\(film.mimeType, privacy: .public) remux=\(film.prepared.isRemuxed, privacy: .public)")
         if retryRejectedFormat(film, playing: wantsPlay) { return }
         _ = invalidate()

@@ -74,7 +74,7 @@ encode -i "$base" -c copy -encryption_scheme cenc-aes-ctr -encryption_key 555555
 
 swiftc -swift-version 5 -D LUMACAST_MEDIA_TEST \
     -module-cache-path "${CLANG_MODULE_CACHE_PATH:-${TMPDIR:-/tmp}/lumacast-swift-cache}" \
-    "$root"/Sources/TVStream/{Localization,Library,Library/Monitoring,Media,Networking/HTTP,Playback}/*.swift \
+    "$root"/Sources/TVStream/{Diagnostics,Localization,Library,Library/Monitoring,Media,Networking/HTTP,Playback}/*.swift \
     "$root/Tests/Integration/MockRenderer.swift" "$root/Tests/Integration/FormatChecks.swift" \
     -o "$app/Contents/MacOS/FormatChecks"
 HOME="$scratch/home" CFFIXED_USER_HOME="$scratch/home" TMPDIR="$scratch" \

@@ -1,3 +1,4 @@
+import Combine
 import CryptoKit
 import Darwin
 import Foundation
@@ -8,18 +9,45 @@ enum ToolCommand {
     private static let queue = DispatchQueue.global(qos: .utility)
     typealias LineHandler = @Sendable (String) throws -> Void
 
+    @MainActor
+    final class Inactivity: ObservableObject {
+        static let shared = Inactivity()
+        @Published private(set) var stalled: UUID?
+        private var resume: (() -> Void)?
+
+        fileprivate func show(_ id: UUID, wait: @escaping () -> Void) {
+            resume = wait
+            stalled = id
+        }
+
+        fileprivate func clear(_ id: UUID) {
+            guard stalled == id else { return }
+            stalled = nil
+            resume = nil
+        }
+
+        func wait() { resume?() }
+    }
+
+    struct ActivityClock: Sendable {
+        var uptime: @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    }
+
     /// When stdout carries video bytes, return their SHA-256 and read any progress lines from stderr.
     static func run(_ executable: URL, _ arguments: [String], timeout: Double? = nil, hashOutput: Bool = false,
+                    inactivityInterval: TimeInterval = 60,
+                    clock: ActivityClock = .init(),
+                    diskSpace: EncodingDiskSpace? = nil,
                     line: LineHandler? = nil) async throws -> Data {
         try Task.checkCancellation()
-        let child = Child()
+        let child = Child(interval: inactivityInterval, uptime: clock.uptime)
         try registry.add(child)
         defer { registry.remove(child) }
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 queue.async {
                     continuation.resume(with: Result {
-                        try child.execute(executable, arguments, timeout: timeout, hashOutput: hashOutput, line: line)
+                        try child.execute(executable, arguments, timeout: timeout, hashOutput: hashOutput, diskSpace: diskSpace, line: line)
                     })
                 }
             }
@@ -70,6 +98,55 @@ enum ToolCommand {
         private var cancelled = false
         private var timedOut = false
 
+        private let id = UUID()
+        private let interval: TimeInterval
+        private let uptime: @Sendable () -> TimeInterval
+        private var activity: TimeInterval
+        private var values: [String: Int64] = [:]
+        private var stalled = false
+        private var resourceError: Error?
+
+        init(interval: TimeInterval, uptime: @escaping @Sendable () -> TimeInterval) {
+            self.interval = interval
+            self.uptime = uptime
+            activity = uptime()
+        }
+
+        private func reset() {
+            activity = uptime()
+            if stalled {
+                stalled = false
+                DispatchQueue.main.async { [id] in Inactivity.shared.clear(id) }
+            }
+        }
+
+        private func inspect() {
+            lock.withLock {
+                guard !cancelled, lifetime != nil, !stalled,
+                      uptime() - activity >= interval else { return }
+                stalled = true
+                DispatchQueue.main.async { [weak self, id] in
+                    Inactivity.shared.show(id) { [weak self] in
+                        guard let self else { return }
+                        self.lock.withLock { self.reset() }
+                    }
+                }
+            }
+        }
+
+        private func observe(_ line: String) {
+            let pair = line.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            guard pair.count == 2, ["frame", "out_time_us", "total_size"].contains(pair[0]),
+                  let value = Int64(pair[1].trimmingCharacters(in: .whitespaces)) else { return }
+            let key = String(pair[0])
+            lock.withLock {
+                if value > (values[key] ?? 0) {
+                    values[key] = value
+                    reset()
+                }
+            }
+        }
+
         func stop(timeout: Bool = false) {
             lock.withLock {
                 cancelled = true
@@ -79,7 +156,8 @@ enum ToolCommand {
             }
         }
 
-        func execute(_ tool: URL, _ arguments: [String], timeout: Double?, hashOutput: Bool, line: LineHandler?) throws -> Data {
+        func execute(_ tool: URL, _ arguments: [String], timeout: Double?, hashOutput: Bool,
+                     diskSpace: EncodingDiskSpace?, line: LineHandler?) throws -> Data {
             let output = Pipe(), errors = Pipe(), owner = Pipe()
             let writer = owner.fileHandleForWriting
             guard fcntl(writer.fileDescriptor, F_SETFD, FD_CLOEXEC) == 0 else {
@@ -101,6 +179,7 @@ enum ToolCommand {
                 process.standardError = errors
                 do { try process.run() }
                 catch {
+                    RuntimeLog.shared.record("media.tool.launch", code: (error as NSError).code)
                     MediaTools.log.error("Cannot launch \(tool.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .private)")
                     throw MediaFailure(L10n.text("Could not start video processing. Check your LumaCast installation."))
                 }
@@ -109,13 +188,37 @@ enum ToolCommand {
             if let timeout { queue.asyncAfter(deadline: .now() + timeout, execute: deadline) }
             defer { deadline.cancel() }
 
+            let timer = DispatchSource.makeTimerSource(queue: queue)
+            let period = max(0.05, min(1, interval / 4))
+            timer.schedule(deadline: .now() + period, repeating: period)
+            timer.setEventHandler { [weak self] in
+                guard let self else { return }
+                do { try diskSpace?.check() }
+                catch {
+                    self.lock.withLock { self.resourceError = error }
+                    self.stop()
+                }
+                if timeout == nil { self.inspect() }
+            }
+            timer.resume()
+            defer {
+                timer.cancel()
+                lock.withLock {
+                    cancelled = true
+                    reset()
+                }
+            }
+            let report: LineHandler = { [self] text in
+                observe(text)
+                try line?(text)
+            }
             let stderr = ErrorOutput()
             let drained = DispatchGroup()
             queue.async(group: drained) {
-                if hashOutput, let line {
+                if hashOutput, line != nil {
                     do {
                         _ = try Self.read(errors.fileHandleForReading, diagnostics: true) { text in
-                            try stderr.receive(text, progress: line)
+                            try stderr.receive(text, progress: report)
                         }
                     } catch {
                         stderr.failure = error
@@ -124,8 +227,8 @@ enum ToolCommand {
                 } else { stderr.read(errors.fileHandleForReading) }
             }
             let stdout = Result {
-                if hashOutput { return try Self.hash(output.fileHandleForReading) }
-                return try Self.read(output.fileHandleForReading, line: line)
+                if hashOutput { return try hash(output.fileHandleForReading) }
+                return try Self.read(output.fileHandleForReading, line: line == nil ? nil : report)
             }
             if case .failure = stdout { stop() }
             process.waitUntilExit()
@@ -133,14 +236,23 @@ enum ToolCommand {
 
             let (interrupted, expired) = lock.withLock { (cancelled, timedOut) }
             if expired {
+                RuntimeLog.shared.record("media.tool.timeout")
                 MediaTools.log.error("\(tool.lastPathComponent, privacy: .public) timed out")
                 throw MediaFailure(L10n.text("The operation timed out. Try opening the file again."))
             }
             let data = try stdout.get()
             if let failure = stderr.failure { throw failure }
+            if let error = lock.withLock({ resourceError }) { throw error }
             if interrupted { throw CancellationError() }
             guard process.terminationStatus == 0 else {
                 let detail = String(decoding: stderr.tail, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+                let event: StaticString
+                switch tool.lastPathComponent {
+                case "ffmpeg": event = "media.ffmpeg.exit"
+                case "ffprobe": event = "media.ffprobe.exit"
+                default: event = "media.tool.exit"
+                }
+                RuntimeLog.shared.record(event, code: Int(process.terminationStatus))
                 MediaTools.log.error("\(tool.lastPathComponent, privacy: .public) exited with status \(self.process.terminationStatus): \(detail, privacy: .private)")
                 throw Self.failure(tool: tool, arguments: arguments, detail: detail)
             }
@@ -157,6 +269,9 @@ enum ToolCommand {
             }
             if diagnostic.contains("no such file or directory") {
                 return MediaFailure(L10n.text("The file was not found. Check its location in Finder."))
+            }
+            if diagnostic.contains("ebml header parsing failed") {
+                return MediaFailure(L10n.text("The video header is missing or damaged. Finish downloading the file or choose another copy."))
             }
             if diagnostic.contains("invalid utf-8") && arguments.contains("srt") {
                 return MediaFailure(L10n.text("Could not read the subtitles. Save the SRT file in UTF-8."))
@@ -179,12 +294,13 @@ enum ToolCommand {
             return MediaFailure(L10n.text("Could not prepare the video for the TV. Check whether it opens on your Mac."))
         }
 
-        private static func hash(_ handle: FileHandle) throws -> Data {
+        private func hash(_ handle: FileHandle) throws -> Data {
             defer { try? handle.close() }
             var digest = SHA256()
             var hasBytes = false
             while let chunk = try autoreleasepool(invoking: { try handle.read(upToCount: 256 * 1024) }), !chunk.isEmpty {
                 hasBytes = true
+                lock.withLock { reset() }
                 digest.update(data: chunk)
             }
             return hasBytes ? Data(digest.finalize()) : Data()

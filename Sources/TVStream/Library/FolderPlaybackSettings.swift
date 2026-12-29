@@ -61,24 +61,28 @@ struct FolderTrack: Codable, Hashable, Sendable {
 }
 
 struct FolderTrackOptions {
-    var audio: [MediaTrack] = []
-    var subtitles: [MediaTrack] = []
+    private var audioChoices: [(track: MediaTrack, key: FolderTrack)]
+    private var subtitleChoices: [(track: MediaTrack, key: FolderTrack)]
+    var audio: [MediaTrack] { audioChoices.map(\.track) }
+    var subtitles: [MediaTrack] { subtitleChoices.map(\.track) }
+    var isEmpty: Bool { audioChoices.isEmpty && subtitleChoices.isEmpty }
 
     init(audio: [MediaTrack] = [], subtitles: [MediaTrack] = []) {
-        self.audio = Self.unique(audio)
-        self.subtitles = Self.unique(subtitles)
+        audioChoices = Self.unique(audio)
+        subtitleChoices = Self.unique(subtitles)
     }
 
-    private static func unique(_ tracks: [MediaTrack]) -> [MediaTrack] {
-        let groups = Dictionary(grouping: tracks, by: FolderTrack.init)
-        return tracks.filter { groups[FolderTrack($0)]?.count == 1 }
+    private static func unique(_ tracks: [MediaTrack]) -> [(track: MediaTrack, key: FolderTrack)] {
+        let pairs = tracks.map { (track: $0, key: FolderTrack($0)) }
+        let groups = Dictionary(grouping: pairs, by: \.key)
+        return pairs.filter { groups[$0.key]?.count == 1 }
     }
 
     mutating func intersect(_ next: FolderTrackOptions) {
-        let audioKeys = Set(next.audio.map(FolderTrack.init))
-        let subtitleKeys = Set(next.subtitles.map(FolderTrack.init))
-        audio.removeAll { !audioKeys.contains(FolderTrack($0)) }
-        subtitles.removeAll { !subtitleKeys.contains(FolderTrack($0)) }
+        let audioKeys = Set(next.audioChoices.map(\.key))
+        let subtitleKeys = Set(next.subtitleChoices.map(\.key))
+        audioChoices.removeAll { !audioKeys.contains($0.key) }
+        subtitleChoices.removeAll { !subtitleKeys.contains($0.key) }
     }
 }
 
@@ -89,6 +93,7 @@ extension PlayerStore {
     }
 
     func setFolderSettings(_ settings: FolderPlaybackSettings, in queue: UUID) {
+        guard canEditLibrary else { return }
         guard queue == Self.rootQueue || folders.contains(where: { $0.id == queue }) else { return }
         let previous = folderPlaybackSettings[queue] ?? .init()
         guard settings != previous else { return }
@@ -115,22 +120,67 @@ extension PlayerStore {
         item.inheritsFolderAudio ? settings(for: item).audioIndex(in: info.audioTracks) : item.audioIndex
     }
 
-    func commonTracks(in queue: UUID, ids: [UUID]) async throws -> FolderTrackOptions {
+    struct CachedTracks {
+        let url: URL
+        let revision: String
+        let options: FolderTrackOptions
+    }
+
+    struct TrackReadFailure: LocalizedError {
+        let file: String
+        var errorDescription: String? { L10n.text("Couldn’t read tracks from “\(file)”.") }
+    }
+
+    nonisolated private static func tracks(at url: URL, cached: CachedTracks?) async throws -> CachedTracks {
+        let access = FileAccess(url)
+        defer { withExtendedLifetime(access) {} }
+        do {
+            let revision = try MediaTools.fileRevision(url)
+            if let cached, cached.url == url, cached.revision == revision { return cached }
+            let lists = try await MediaTools.readTrackLists(url)
+            guard try MediaTools.fileRevision(url) == revision else { throw TrackReadFailure(file: url.lastPathComponent) }
+            return CachedTracks(url: url, revision: revision,
+                                options: FolderTrackOptions(audio: lists.audio, subtitles: lists.subtitles))
+        } catch {
+            try Task.checkCancellation()
+            throw TrackReadFailure(file: url.lastPathComponent)
+        }
+    }
+
+    nonisolated private static func scanTracks(_ inputs: [(UUID, URL, CachedTracks?)],
+                                               progress: @MainActor (Int) -> Void) async throws
+        -> (FolderTrackOptions, [UUID: CachedTracks]) {
         var common: FolderTrackOptions?
+        var updates: [UUID: CachedTracks] = [:]
+        for (index, input) in inputs.enumerated() {
+            try Task.checkCancellation()
+            let (id, url, cached) = input
+            let result = try await tracks(at: url, cached: cached)
+            if result.revision != cached?.revision || result.url != cached?.url { updates[id] = result }
+            if common == nil { common = result.options }
+            else { common?.intersect(result.options) }
+            if index % 20 == 0 || index == inputs.count - 1 { await progress(index + 1) }
+            if common?.isEmpty == true { break }
+        }
+        try Task.checkCancellation()
+        return (common ?? .init(), updates)
+    }
+
+    func commonTracks(in queue: UUID, ids: [UUID], progress: @MainActor (Int) -> Void = { _ in }) async throws -> FolderTrackOptions {
+        let revision = trackRevisions[queue]
+        var inputs: [(UUID, URL, CachedTracks?)] = []
         for id in ids {
             try Task.checkCancellation()
             guard folderForItem[id] == queue, let asset = await assetForReading(id), folderForItem[id] == queue else {
                 throw CancellationError()
             }
-            let access = FileAccess(asset.url)
-            defer { withExtendedLifetime(access) {} }
-            let lists = try await MediaTools.readTrackLists(asset.url)
-            let tracks = FolderTrackOptions(audio: lists.audio, subtitles: lists.subtitles)
-            try Task.checkCancellation()
-            if common == nil { common = tracks }
-            else { common?.intersect(tracks) }
-            if common?.audio.isEmpty == true, common?.subtitles.isEmpty == true { break }
+            inputs.append((id, asset.url, trackCache[id]))
         }
-        return common ?? .init()
+        let (common, updates) = try await Self.scanTracks(inputs, progress: progress)
+        try Task.checkCancellation()
+        guard revision == trackRevisions[queue], !shuttingDown, !folderUnavailable(queue),
+              inputs.allSatisfy({ folderForItem[$0.0] == queue && item($0.0)?.url == $0.1 }) else { throw CancellationError() }
+        trackCache.merge(updates) { _, latest in latest }
+        return common
     }
 }

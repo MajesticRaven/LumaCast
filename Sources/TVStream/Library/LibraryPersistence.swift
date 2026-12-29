@@ -62,6 +62,11 @@ private struct PlaybackCheckpoint: Codable {
 // and atomic filesystem writes happen off the UI thread in submission order.
 final class LibraryPersistence {
     private static let log = Logger(subsystem: "local.lumacast.player", category: "library")
+    enum WriteOperation {
+        case archive, migrate, backup, rotate, redact, primary, checkpoint, removeCheckpoint
+    }
+    typealias WriteCheck = @Sendable (WriteOperation) throws -> Void
+    private let beforeWrite: WriteCheck?
     private let url: URL
     private let writer = DispatchQueue(label: "local.lumacast.library-writer", qos: .utility)
     private var checkpointURL: URL { url.appendingPathExtension("position") }
@@ -76,11 +81,23 @@ final class LibraryPersistence {
     // The main actor can already be working with a newer, uncommitted revision.
     private var committedRevision: UUID?
     private var needsBackup = false
+    private var needsCheckpointCleanup = false
+    fileprivate struct CleanupFailure: LocalizedError {
+        var errorDescription: String? {
+            L10n.text("The library was saved, but an obsolete playback checkpoint couldn’t be removed.")
+        }
+    }
+    private var foldersToForget = Set<UUID>()
     private var historyToForget = Set<UUID>() // writer queue
     private var backupOnlyLinkedRows: [UUID: Set<UUID>] = [:] // writer queue
 
+    func forgetFolders(_ ids: Set<UUID>) {
+        guard !recoveryPending, !incompatible else { return }
+        writer.async { self.foldersToForget.formUnion(ids) }
+    }
+
     func forgetHistory(_ ids: Set<UUID>) {
-        guard canSave, !ids.isEmpty else { return }
+        guard !recoveryPending, !incompatible, !ids.isEmpty else { return }
         writer.async { self.historyToForget.formUnion(ids) }
     }
 
@@ -100,10 +117,17 @@ final class LibraryPersistence {
         }
     }
 
-    init(url: URL?) {
+    init(url: URL?, beforeWrite: WriteCheck? = nil) {
+        self.beforeWrite = beforeWrite
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         self.url = url ?? base.appendingPathComponent("LumaCast", isDirectory: true).appendingPathComponent("queue.json")
+        acquireLock(identifyOwner: true)
+    }
+
+    private func acquireLock(identifyOwner: Bool = false) {
+        guard lockFD < 0 else { return }
+        canSave = false
         // The manifest is replaced atomically. Lock a stable sibling inode and
         // keep it until the last queued checkpoint has finished writing.
         do {
@@ -111,11 +135,12 @@ final class LibraryPersistence {
             let fd = open(self.url.appendingPathExtension("lock").path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
             guard fd >= 0 else { throw POSIXError(.EACCES) }
             if flock(fd, LOCK_EX | LOCK_NB) == 0 {
+                canSave = true
                 lockFD = fd
                 var pid = getpid()
                 _ = pwrite(fd, &pid, MemoryLayout<pid_t>.size, 0)
             } else {
-                inUseByAnotherInstance = errno == EWOULDBLOCK
+                inUseByAnotherInstance = identifyOwner && errno == EWOULDBLOCK
                 var pid: pid_t = 0
                 if inUseByAnotherInstance, pread(fd, &pid, MemoryLayout<pid_t>.size, 0) == MemoryLayout<pid_t>.size, pid > 0 { ownerPID = pid }
                 close(fd)
@@ -125,6 +150,53 @@ final class LibraryPersistence {
     }
 
     deinit { if lockFD >= 0 { close(lockFD) } }
+
+    private var readVersions: [FileVersion?] = []
+    private var versions: [FileVersion?] { [FileVersion(url), FileVersion(backupURL)] }
+    private var checkedVersions: [FileVersion?] = []
+    private(set) var recoveryPending = false
+    private(set) var canRecoverBackup = false
+    private(set) var incompatible = false
+
+    private struct Header: Decodable { let formatVersion: Int? }
+    private struct FutureLibrary: LocalizedError {
+        var errorDescription: String? { L10n.text("This library requires a newer version of LumaCast. Saving is disabled.") }
+    }
+
+    // Validate both files before migration, cleanup or rotation. Recheck external
+    // replacements without decoding a season on each progress checkpoint.
+    private func validateVersions() throws {
+        let current = versions
+        if current == checkedVersions { return }
+        for path in [url, backupURL] {
+            do {
+                let data = try Data(contentsOf: path)
+                if let header = try? JSONDecoder().decode(Header.self, from: data), (header.formatVersion ?? 1) > 1 {
+                    throw FutureLibrary()
+                }
+            } catch let error as CocoaError where error.code == .fileReadNoSuchFile { continue }
+        }
+        checkedVersions = current
+    }
+
+    func enableWriting(confirmRecovery: Bool = false) -> Bool {
+        guard !incompatible, !inUseByAnotherInstance, !recoveryPending || (confirmRecovery && canRecoverBackup) else { return false }
+        if canSave { return true }
+        return writer.sync {
+            acquireLock()
+            guard lockFD >= 0, readVersions == versions, (try? validateVersions()) != nil else {
+                canSave = false
+                return false
+            }
+            canSave = !recoveryPending
+            return true
+        }
+    }
+
+    fileprivate func finishRecovery() {
+        recoveryPending = false
+        canSave = lockFD >= 0
+    }
 
     private enum Manifest {
         case loaded(LibraryState), missing, damaged(Data), unreadable
@@ -141,14 +213,51 @@ final class LibraryPersistence {
 
     fileprivate func read() -> (state: LibraryState?, notice: String?, recovered: Bool) {
         if inUseByAnotherInstance { return (nil, L10n.text("Another instance of LumaCast already has this library open."), false) }
+        readVersions = versions
+        do { try validateVersions() }
+        catch let error as FutureLibrary {
+            incompatible = true
+            canSave = false
+            // Show whatever this build can decode. Never repair, migrate or
+            // rotate either copy while one carries a newer schema.
+            for path in [url, backupURL] {
+                if case let .loaded(state) = manifest(at: path) { return (state, error.localizedDescription, false) }
+            }
+            return (nil, error.localizedDescription, false)
+        } catch { canSave = false }
         let primary = manifest(at: url)
         if case let .loaded(state) = primary {
             validatedPrimary = FileVersion(url)
             committedRevision = state.revision
-            if canSave { writer.async { self.inspectOldHistory(against: state) } }
+            if canSave {
+                var migrated = state
+                if migrated.migrateIfNeeded() {
+                    do {
+                        try beforeWrite?(.migrate)
+                        try JSONEncoder().encode(migrated).write(to: url, options: .atomic)
+                        validatedPrimary = FileVersion(url)
+                    } catch { canSave = false }
+                }
+                if canSave { writer.async { self.inspectOldHistory(against: state) } }
+            }
             return (state, canSave ? nil : L10n.text("Couldn’t open the library for writing. Check available disk space and permissions."), false)
         }
         let backup = manifest(at: backupURL)
+        if case let .damaged(bytes) = primary,
+           let document = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any],
+           let rows = document["items"] as? [Any], !rows.isEmpty {
+            let alternative: LibraryState?
+            if case let .loaded(saved) = backup { alternative = saved } else { alternative = nil }
+            if LibraryState.recovering(bytes, using: alternative) == nil {
+                recoveryPending = true
+                canRecoverBackup = alternative != nil
+                canSave = false
+                let count = alternative?.items.count ?? 0
+                let linked = alternative?.folders?.compactMap { $0.directoryURL == nil ? nil : $0.name } ?? []
+                let info = L10n.text("No readable videos out of \(rows.count). Backup contains \(count) videos. Linked folders: \(linked.count).")
+                return (alternative, ([info] + linked).joined(separator: " · "), false)
+            }
+        }
         var damaged = false
         for (result, path) in [(primary, url), (backup, backupURL)] {
             switch result {
@@ -185,11 +294,17 @@ final class LibraryPersistence {
                 try writeManifest(JSONEncoder().encode(state))
                 committedRevision = state.revision
             }
-            catch { return (state, L10n.text("The library was recovered, but it couldn’t be saved. Check available disk space and permissions."), true) }
+            catch {
+                canSave = false
+                readVersions = versions
+                return (state, L10n.text("The library was recovered, but it couldn’t be saved. Check available disk space and permissions."), true)
+            }
             let recovered = state
             writer.async { self.inspectOldHistory(against: recovered) }
-            return (state, repaired != nil ? L10n.text("The library was recovered. The damaged file was saved separately.") :
-                                  L10n.text("The library was recovered from a backup."), true)
+            let notice = repaired != nil ? L10n.text("The library was recovered. The damaged file was saved separately.") :
+                L10n.text("The library was recovered from a backup.")
+            let linked = state.folders?.compactMap { $0.directoryURL == nil ? nil : $0.name } ?? []
+            return (state, ([notice] + linked).joined(separator: " · "), true)
         }
         return (nil, damaged ? L10n.text("Couldn’t recover the library. The damaged files were saved alongside queue.json.") : nil, false)
     }
@@ -206,24 +321,20 @@ final class LibraryPersistence {
             archive = path.appendingPathExtension(suffix + "-" + UUID().uuidString)
         }
         // The primary remains in place until its repaired replacement is durable.
+        try beforeWrite?(.archive)
         try fm.copyItem(at: path, to: archive)
     }
 
     // Older releases could leave an expired transfer in the backup alone. Compare
     // once off the UI thread. A dormant disk is never scanned or modified here.
     private func inspectOldHistory(against current: LibraryState) {
-        // Preserve each manifest's own revision and checkpoint. Normal backup
-        // rotation would replace the older, independently restorable history.
-        var migrated = current
-        if migrated.migrateIfNeeded(), let validatedPrimary, FileVersion(url) == validatedPrimary {
-            do {
-                try JSONEncoder().encode(migrated).write(to: url, options: .atomic)
-                self.validatedPrimary = FileVersion(url)
-            } catch { Self.log.debug("Could not migrate the library: \(error.localizedDescription, privacy: .private)") }
-        }
+        do { try validateVersions() } catch { return }
         let currentIDs = Set(current.items.map(\.id))
         do { try removeUnownedCheckpoint(keeping: currentIDs) }
-        catch { Self.log.debug("Could not remove an obsolete library checkpoint: \(error.localizedDescription, privacy: .private)") }
+        catch {
+            needsCheckpointCleanup = true
+            Self.log.debug("Could not remove an obsolete library checkpoint: \(error.localizedDescription, privacy: .private)")
+        }
         guard case var .loaded(backup) = manifest(at: backupURL) else { return }
         let linked = Set((current.folders ?? []).compactMap { $0.directoryURL == nil ? nil : $0.id })
         for row in backup.items where !currentIDs.contains(row.id) {
@@ -266,6 +377,7 @@ final class LibraryPersistence {
         do { data = try Data(contentsOf: checkpointURL) }
         catch let error as CocoaError where error.code == .fileReadNoSuchFile { return }
         if let record = try? JSONDecoder().decode(PlaybackCheckpoint.self, from: data), ids.contains(record.itemID) { return }
+        try beforeWrite?(.removeCheckpoint)
         try FileManager.default.removeItem(at: checkpointURL)
     }
 
@@ -275,6 +387,7 @@ final class LibraryPersistence {
         let fm = FileManager.default
         let directory = url.deletingLastPathComponent()
         try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        try validateVersions()
         let current = FileVersion(url)
         if let current, current != validatedPrimary {
             // An external edit during this session must not rotate corrupt data over a good backup.
@@ -285,35 +398,75 @@ final class LibraryPersistence {
             case .unreadable: throw CocoaError(.fileReadNoPermission)
             }
         }
-        if !historyToForget.isEmpty, let snapshot {
+        let staging = directory.appendingPathComponent(".lumacast-backup-" + UUID().uuidString)
+        let hadBackup = fm.fileExists(atPath: backupURL.path)
+        let cleaning = !historyToForget.isEmpty || !foldersToForget.isEmpty
+        var staged = false
+        var retainStaging = false
+        defer { if staged && !retainStaging { try? fm.removeItem(at: staging) } }
+        if needsBackup, hadBackup { try archiveDamaged(backupURL) }
+        if cleaning, let snapshot {
+            try beforeWrite?(.redact)
             let source = current != nil && current == validatedPrimary ? url : backupURL
             switch manifest(at: source) {
             case var .loaded(previous):
+                previous.removeFolders(foldersToForget)
                 previous.redactHistory(historyToForget, matching: snapshot)
-                try JSONEncoder().encode(previous).write(to: backupURL, options: .atomic)
+                try JSONEncoder().encode(previous).write(to: staging, options: .atomic)
             case .damaged:
                 try archiveDamaged(source)
-                try data.write(to: backupURL, options: .atomic)
-            case .missing: try data.write(to: backupURL, options: .atomic)
+                try data.write(to: staging, options: .atomic)
+            case .missing: try data.write(to: staging, options: .atomic)
             case .unreadable: throw CocoaError(.fileReadNoPermission)
             }
-            needsBackup = false
+            staged = true
         } else if let current, current == validatedPrimary {
-            let staging = directory.appendingPathComponent(".lumacast-backup-" + UUID().uuidString)
-            defer { try? fm.removeItem(at: staging) }
+            try beforeWrite?(.backup)
             try fm.copyItem(at: url, to: staging)
-            guard rename(staging.path, backupURL.path) == 0 else {
+            staged = true
+        } else if needsBackup || !hadBackup {
+            try beforeWrite?(.backup)
+            try data.write(to: staging, options: .atomic)
+            staged = true
+        }
+
+        // Keep the previous backup until the primary replacement commits.
+        // On first save a failed replacement must not leave a phantom library.
+        if staged {
+            try beforeWrite?(.rotate)
+            guard renamex_np(staging.path, backupURL.path, UInt32(hadBackup ? RENAME_SWAP : RENAME_EXCL)) == 0 else {
                 throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
             }
-        } else if needsBackup || !fm.fileExists(atPath: backupURL.path) {
-            try data.write(to: backupURL, options: .atomic)
-            needsBackup = false
         }
-        try data.write(to: url, options: .atomic)
+        do {
+            try beforeWrite?(.primary)
+            try data.write(to: url, options: .atomic)
+        } catch {
+            if staged {
+                if hadBackup {
+                    retainStaging = true
+                    guard rename(staging.path, backupURL.path) == 0 else {
+                        throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                    }
+                } else {
+                    try fm.removeItem(at: backupURL)
+                }
+            }
+            throw error
+        }
+        needsBackup = false
         validatedPrimary = FileVersion(url)
-        if !historyToForget.isEmpty, let snapshot {
-            try removeUnownedCheckpoint(keeping: Set(snapshot.items.map(\.id)))
-            historyToForget.removeAll(keepingCapacity: false)
+        checkedVersions = versions
+        if let snapshot {
+            committedRevision = snapshot.revision
+            needsCheckpointCleanup = needsCheckpointCleanup || cleaning
+            foldersToForget.removeAll()
+            historyToForget.removeAll()
+            if needsCheckpointCleanup {
+                do { try removeUnownedCheckpoint(keeping: Set(snapshot.items.map(\.id))) }
+                catch { throw CleanupFailure() }
+                needsCheckpointCleanup = false
+            }
         }
     }
 
@@ -324,27 +477,35 @@ final class LibraryPersistence {
         return saved
     }
 
-    fileprivate func save(_ state: LibraryState, onError: @escaping @MainActor (Error) -> Void) {
+    fileprivate func save(_ state: LibraryState, completion: @escaping @MainActor (Error?) -> Void) {
         writer.async { [self] in
             do {
                 try writeManifest(JSONEncoder().encode(state), cleaning: state)
-                committedRevision = state.revision
+                DispatchQueue.main.async { completion(nil) }
             } catch {
-                Task { @MainActor in onError(error) }
+                DispatchQueue.main.async { completion(error) }
             }
         }
     }
 
-    fileprivate func save(_ checkpoint: PlaybackCheckpoint, onError: @escaping @MainActor (Error) -> Void) {
+    fileprivate func save(_ checkpoint: PlaybackCheckpoint, completion: @escaping @MainActor (Error?) -> Void) {
         writer.async { [self] in
             // A failed manifest write already reports an error. Preserve the last
             // usable checkpoint until a replacement manifest actually succeeds.
             guard committedRevision == checkpoint.revision else { return }
             do {
+                try validateVersions()
+                try beforeWrite?(.checkpoint)
                 try JSONEncoder().encode(checkpoint).write(to: checkpointURL, options: .atomic)
             } catch {
-                Task { @MainActor in onError(error) }
+                DispatchQueue.main.async { completion(error) }
             }
+        }
+    }
+
+    func awaitWrites() async {
+        await withCheckedContinuation { continuation in
+            writer.async { DispatchQueue.main.async { continuation.resume() } }
         }
     }
 
@@ -391,13 +552,18 @@ private struct RestoredFolders {
 }
 
 extension PlayerStore {
-    func restore() -> Bool {
-        let loaded = persistence.read()
-        if let notice = loaded.notice { message = notice }
-        guard let state = loaded.state else { return false }
-        let tree = RestoredFolders(state.folders ?? [], rootID: Self.rootQueue)
-        var repaired = tree.repaired || loaded.recovered
-        folders = tree.folders.map { folder in
+    struct RestoredLibrary {
+        let state: LibraryState?
+        let notice: String?
+        let recovered: Bool
+        fileprivate let checkpoint: PlaybackCheckpoint?
+    }
+
+    nonisolated static func loadLibrary(_ persistence: LibraryPersistence) -> RestoredLibrary {
+        var loaded = persistence.read()
+        let tree = RestoredFolders(loaded.state?.folders ?? [], rootID: rootQueue)
+        loaded.recovered = loaded.recovered || tree.repaired
+        loaded.state?.folders = tree.folders.map { folder in
             var restored = folder
             if var url = restored.directoryURL {
                 var bookmark = restored.bookmark
@@ -406,11 +572,25 @@ extension PlayerStore {
                     if restored.name == folder.directoryURL?.lastPathComponent { restored.name = url.lastPathComponent }
                     restored.directoryURL = url
                     restored.bookmark = bookmark
-                    repaired = true
+                    loaded.recovered = true
                 }
             }
             return restored
         }
+        return RestoredLibrary(state: loaded.state, notice: loaded.notice, recovered: loaded.recovered,
+                               checkpoint: persistence.checkpoint(for: loaded.state?.revision))
+    }
+
+    func restore(_ loaded: RestoredLibrary) -> Bool {
+        if let notice = loaded.notice {
+            if !persistence.canSave {
+                RuntimeLog.shared.record("library.open")
+                libraryWarning = notice
+            } else { message = notice }
+        }
+        guard let state = loaded.state else { return false }
+        var repaired = loaded.recovered
+        folders = state.folders ?? []
         let folderIDs = Set(folders.map(\.id))
         let linkedIDs = Set(folders.compactMap { $0.directoryURL == nil ? nil : $0.id })
         folderPlaybackSettings = (state.folderPlaybackSettings ?? [:]).filter {
@@ -461,7 +641,7 @@ extension PlayerStore {
         libraryRevision = state.revision
         needsSnapshot = repaired || oldMoves || cleanedCompletion || state.revision == nil || selections.count != savedSelections.count ||
             state.resumes?.count != resumeItems.count || (state.collapsedFolderIDs?.count ?? 0) != collapsedFolderIDs.count
-        if let saved = persistence.checkpoint(for: state.revision), let queue = folderForItem[saved.itemID],
+        if let saved = loaded.checkpoint, let queue = folderForItem[saved.itemID],
            saved.folderID == nil || (saved.folderID == queue && resumeItems[queue] == saved.itemID),
            let asset = item(saved.itemID) {
             asset.position = saved.seconds
@@ -477,7 +657,16 @@ extension PlayerStore {
     }
 
     func persist() {
-        guard !restoring, persistence.canSave else { return }
+        guard !restoring else { return }
+        guard persistence.canSave else {
+            // Immediate commits can be the only edit in a temporarily locked session.
+            if canEditLibrary { needsSnapshot = true }
+            return
+        }
+        saveSnapshot()
+    }
+
+    private func saveSnapshot(confirmingRecovery: Bool = false) {
         // An explicit commit already includes every pending edit.
         saveJob?.cancel()
         saveJob = nil
@@ -499,28 +688,77 @@ extension PlayerStore {
                                  libraryColumnVisibility: libraryColumnVisibility, revision: revision, items: records, selection: selection, deviceDescriptionURL: lastDeviceLocation?.url,
                                  deviceAdvertisedHost: lastDeviceLocation?.advertisedHost, deviceID: lastDeviceID,
                                  autoNext: preferences.nextEpisode != .stop, preferences: preferences)
+        saveSequence &+= 1
         libraryRevision = revision
         lastSave = Date()
         needsSnapshot = false
+        lastSaveFailed = false
         persistence.save(state) { [weak self] error in
-            guard let self, libraryRevision == revision else { return }
-            libraryRevision = nil
+            guard let self, !shuttingDown, libraryRevision == revision else { return }
+            if confirmingRecovery { recoverySaving = false }
+            guard let error else {
+                if confirmingRecovery {
+                    persistence.finishRecovery()
+                    startLibraryObservers(cleanOldHistory: false)
+                    resumeFinderOpen()
+                }
+                if !needsSnapshot || confirmingRecovery { libraryWarning = nil }
+                return
+            }
+            if !(error is LibraryPersistence.CleanupFailure) { libraryRevision = nil }
+            lastSaveFailed = true
             needsSnapshot = true
+            RuntimeLog.shared.record("library.save", code: (error as NSError).code)
             Self.log.error("Library save failed: \(error.localizedDescription, privacy: .private)")
-            guard !shuttingDown else { return }
             switch (error as? CocoaError)?.code {
             case .fileWriteOutOfSpace:
-                message = L10n.text("Couldn’t save the library. Free up some space on your Mac.")
+                libraryWarning = L10n.text("Couldn’t save the library. Free up some space on your Mac.")
             case .fileWriteNoPermission, .fileWriteVolumeReadOnly:
-                message = L10n.text("Couldn’t save the library. LumaCast needs write permission.")
+                libraryWarning = L10n.text("Couldn’t save the library. LumaCast needs write permission.")
             default:
-                message = L10n.text("Couldn’t save changes to the library.")
+                libraryWarning = (error as? LocalizedError)?.errorDescription ?? L10n.text("Couldn’t save changes to the library.")
             }
         }
     }
 
+    func retrySaving(confirmRecovery: Bool = false) {
+        guard !restoring, !shuttingDown, !recoverySaving, confirmRecovery == persistence.recoveryPending else { return }
+        guard persistence.enableWriting(confirmRecovery: confirmRecovery) else {
+            if !persistence.incompatible {
+                RuntimeLog.shared.record("library.write-locked")
+                libraryWarning = L10n.text("The library changed or is still locked. Check permissions and reopen it before saving.")
+            }
+            return
+        }
+        recoverySaving = confirmRecovery
+        saveSnapshot(confirmingRecovery: confirmRecovery)
+    }
+
+    // Drain both the writer and its main-queue acknowledgements. A change that
+    // arrives during the wait must be included in a newer acknowledged revision.
+    func flushForQuit() async -> Bool {
+        await restoreTask?.value
+        if persistence.inUseByAnotherInstance { return true }
+        while true {
+            // A confirmed recovery can release a deferred Finder event from
+            // its save acknowledgement. Drain that import before the last save.
+            if recoverySaving { await persistence.awaitWrites() }
+            await finderLookup?.value
+            for job in imports.values { await job.work.value }
+            if needsSnapshot {
+                guard persistence.canSave else { return false }
+                persist()
+            }
+            let sequence = saveSequence
+            await persistence.awaitWrites()
+            if sequence != saveSequence || !imports.isEmpty { continue }
+            if lastSaveFailed && needsSnapshot { return false }
+            if !needsSnapshot { return true }
+        }
+    }
+
     func scheduleSave() {
-        guard !restoring, !shuttingDown else { return }
+        guard canEditLibrary else { return }
         needsSnapshot = true
         saveJob?.cancel()
         saveJob = Task { [weak self] in
@@ -530,7 +768,7 @@ extension PlayerStore {
     }
 
     func record(_ newPosition: Double) {
-        guard newPosition.isFinite, newPosition >= 0 else { return }
+        guard canEditLibrary, newPosition.isFinite, newPosition >= 0 else { return }
         if position != newPosition { position = newPosition }
         guard confirmedPosition != newPosition else { return }
         confirmedPosition = newPosition
@@ -540,12 +778,13 @@ extension PlayerStore {
     }
 
     func checkpointProgress() {
-        guard persistence.canSave, let id = currentID, let queue = folderForItem[id], resumeItems[queue] == id else { return }
+        guard !restoring, persistence.canSave, let id = currentID, let queue = folderForItem[id], resumeItems[queue] == id else { return }
         guard let revision = libraryRevision else { persist(); return }
         // A crash may interrupt a later move or deletion. Validate both manifest
         // revision and folder membership before restoring a checkpoint.
         let saved = PlaybackCheckpoint(folderID: queue, revision: revision, itemID: id, seconds: confirmedPosition)
         lastSave = Date()
+        saveSequence &+= 1
         persistence.save(saved) { [weak self] _ in
             guard let self, !shuttingDown, libraryRevision == revision else { return }
             scheduleSave()

@@ -4,7 +4,11 @@ import Combine
 
 @MainActor
 final class LumaCastDelegate: NSObject, NSApplicationDelegate {
-    let store = PlayerStore()
+    let store = PlayerStore(restoreInBackground: true)
+    var reopenPlayer: (() -> Void)?
+    private var decidingQuit = false
+    private var terminated = false
+    private var openTask: Task<Void, Never>?
     let appearanceSettings = AppearanceSettings()
     private var keepAwakeActivity: NSObjectProtocol?
     private var powerObservation: AnyCancellable?
@@ -12,9 +16,11 @@ final class LumaCastDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         guard !store.persistence.inUseByAnotherInstance, powerObservation == nil else { return }
+        RuntimeLog.shared.start()
+        if store.libraryWarning != nil { RuntimeLog.shared.record("library.open") }
         appearanceSettings.apply(to: NSApplication.shared)
         DispatchQueue.global(qos: .utility).async { RemuxWorkspace.cleanAbandonedRuns() }
-        powerObservation = store.$preferences.map(\.keepAwake).removeDuplicates()
+        powerObservation = store.keepAwakeMode
             .combineLatest(store.streamingWork)
             .map { mode, streaming in
                 switch mode {
@@ -78,14 +84,18 @@ final class LumaCastDelegate: NSObject, NSApplicationDelegate {
             pendingOpen.append(contentsOf: urls.filter(\.isFileURL))
             return
         }
-        var files: [URL] = [], directories: [URL] = []
-        for url in urls where url.isFileURL {
-            if (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
-                directories.append(url)
-            } else { files.append(url) }
+        let previous = openTask
+        openTask = Task { [store] in
+            await previous?.value
+            await store.restoreTask?.value
+            let groups = await Task.detached {
+                Dictionary(grouping: urls.filter(\.isFileURL)) {
+                    (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+                }
+            }.value
+            guard !store.shuttingDown, !store.persistence.incompatible else { return }
+            store.openFilesFromFinder(groups[false] ?? [], directories: groups[true] ?? [])
         }
-        store.openFilesFromFinder(files)
-        for directory in directories { store.linkFolder(at: directory) }
         application.activate(ignoringOtherApps: true)
     }
 
@@ -93,11 +103,46 @@ final class LumaCastDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if store.persistence.inUseByAnotherInstance || store.shuttingDown { return .terminateNow }
+        guard !decidingQuit else { return .terminateLater }
+        decidingQuit = true
+        Task {
+            await openTask?.value
+            while !(await store.flushForQuit()) {
+                let alert = NSAlert()
+                alert.messageText = L10n.text("The latest library changes haven’t been saved.")
+                alert.informativeText = store.libraryWarning ?? L10n.text("Couldn’t save changes to the library.")
+                alert.addButton(withTitle: L10n.text("Stay"))
+                alert.addButton(withTitle: L10n.text("Retry"))
+                alert.addButton(withTitle: L10n.text("Quit Without Saving")).hasDestructiveAction = true
+                switch alert.runModal() {
+                case .alertSecondButtonReturn: store.retrySaving(confirmRecovery: store.persistence.recoveryPending)
+                case .alertThirdButtonReturn:
+                    store.shutdown(discardChanges: true)
+                    sender.reply(toApplicationShouldTerminate: true)
+                    return
+                default:
+                    decidingQuit = false
+                    sender.reply(toApplicationShouldTerminate: false)
+                    DispatchQueue.main.async { [reopenPlayer] in reopenPlayer?() }
+                    return
+                }
+            }
+            store.shutdown()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
+        guard !terminated else { return }
+        terminated = true
         powerObservation = nil
         setKeepAwake(false)
         store.shutdown()
         ToolCommand.shutdown()
         RemuxWorkspace.shutdown()
+        RuntimeLog.shared.flush()
     }
 }

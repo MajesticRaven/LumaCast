@@ -11,6 +11,14 @@ struct AppearanceSettingsView: View {
         return "\(version) (\(build))"
     }()
 
+    private static let diagnostics: String? = {
+        guard let url = Bundle.main.url(forResource: "LumaCastBuild", withExtension: "plist"),
+              let data = try? Data(contentsOf: url),
+              let report = try? PropertyListDecoder().decode([String: String].self, from: data) else { return nil }
+        return [["revision", "state", "fingerprint"], ["source"], ["ffmpeg", "ffmpegArch"], ["ffprobe", "ffprobeArch"]]
+            .map { $0.compactMap { report[$0] }.joined(separator: " · ") }.joined(separator: "\n")
+    }()
+
     var body: some View {
         Form {
             Section(L10n.text("Playback settings")) {
@@ -55,10 +63,15 @@ struct AppearanceSettingsView: View {
                             .foregroundStyle(.secondary)
                             .textSelection(.enabled)
                             .accessibilityIdentifier("app-version")
+                        if let diagnostics = Self.diagnostics {
+                            Text(diagnostics).font(.caption.monospaced()).textSelection(.enabled)
+                                .accessibilityIdentifier("build-diagnostics")
+                        }
                     }
                 }
             }
         }
+        .disabled(!store.canEditLibrary)
         .formStyle(.grouped)
         .pickerStyle(.menu)
         .frame(width: 550, height: 500)

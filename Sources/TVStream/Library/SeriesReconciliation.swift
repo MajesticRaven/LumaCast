@@ -7,6 +7,7 @@ struct SeriesReconciliation {
     private(set) var removed: Set<UUID> = []
     private(set) var inserted: Set<UUID> = []
     private(set) var invalidated: Set<UUID> = []
+    private(set) var needsProbe: Set<UUID> = []
     private(set) var renames: [UUID: (old: URL, new: URL)] = [:]
     private(set) var seededSelection: UUID?
     private(set) var seededResume: UUID?
@@ -35,9 +36,19 @@ struct SeriesReconciliation {
         guard let id, let first = id.split(separator: ":").first, Int(first) != nil else { return nil }
         return objectPart(id)
     }
-    static func sameContent(_ old: String?, _ new: String) -> Bool {
+    static func sameContent(_ old: String?, _ new: String, copied: Bool = false) -> Bool {
         guard let old else { return false }
-        return old == new || old.split(separator: ":").prefix(3) == new.split(separator: ":").prefix(3)
+        if old == new { return true }
+        // Write generations are comparable only on the same filesystem object.
+        if !copied, old.contains(":g"), new.contains(":g") { return false }
+        func payload(_ stamp: String) -> ArraySlice<Substring> {
+            stamp.split(separator: ":").dropFirst(stamp.hasPrefix("v2:") || stamp.hasPrefix("v3:") ? 1 : 0).prefix(3)
+        }
+        return payload(old) == payload(new)
+    }
+
+    static func contentChanged(_ old: String?, _ new: String) -> Bool {
+        return !sameContent(old, new)
     }
 
     init?(previous: [QueueItem], snapshot: SeriesDirectorySnapshot, seeds: [String: QueueItem], preferredSeed: UUID?,
@@ -55,20 +66,26 @@ struct SeriesReconciliation {
             if rows.isEmpty { return nil }
             return
         }
-        let unreadable = Set(snapshot.unreadableSubtrees.flatMap { path in
-            [path, URL(fileURLWithPath: path, isDirectory: true).resolvingSymlinksInPath().standardizedFileURL.path]
-        }).map { $0 + "/" }
-        let listed = Set(unreadable.isEmpty ? [] : snapshot.files.map { $0.url.standardizedFileURL.path })
+        let unreadable = snapshot.unreadableSubtrees.union(snapshot.unreadableAliases)
+        func isUnavailable(_ path: String) -> Bool {
+            if unreadable.contains(path) { return true }
+            var parent = path[...]
+            while let separator = parent.lastIndex(of: "/") {
+                parent = parent[..<separator]
+                if unreadable.contains(String(parent)) { return true }
+            }
+            return false
+        }
+        let listed = Set(unreadable.isEmpty ? [] : snapshot.files.map { $0.url.path })
         var retained: [QueueItem] = []
         let readable = unreadable.isEmpty ? previous : previous.filter { row in
-            let path = row.url.standardizedFileURL.path
+            let path = row.url.path
             guard !listed.contains(path) else { return true }
-            let resolved = row.url.resolvingSymlinksInPath().standardizedFileURL.path
-            if unreadable.contains(where: { path.hasPrefix($0) || resolved.hasPrefix($0) }) {
-                retained.append(row)
-                return false
-            }
-            return true
+            // Inaccessible descendants may no longer resolve through the
+            // root alias. Prefer the original enumerated path when possible.
+            guard isUnavailable(path) || isUnavailable(row.url.resolvingSymlinksInPath().standardizedFileURL.path) else { return true }
+            retained.append(row)
+            return false
         }
         let byPath = Dictionary(readable.map { (relocation?.newPath(for: $0.url) ?? $0.url.path, $0) }, uniquingKeysWith: { first, _ in first })
         let byIdentity = Dictionary(grouping: readable.compactMap { row in row.fileID.map { ($0, row) } }, by: { $0.0 })
@@ -76,7 +93,7 @@ struct SeriesReconciliation {
         let unreadableIDs = Set(retained.compactMap(\.fileID))
         func samePathMatch(_ row: QueueItem, _ entry: SeriesDirectoryEntry) -> Bool {
             guard let oldID = row.fileID, let newID = entry.fileID, oldID != newID else { return true }
-            guard Self.sameContent(row.modificationStamp, entry.modificationStamp) else { return false }
+            guard Self.sameContent(row.modificationStamp, entry.modificationStamp, copied: relocation?.userSelected == true) else { return false }
             if let object = Self.legacyObject(oldID), object == Self.objectPart(newID) { return true }
             return relocation?.userSelected == true && byIdentity[newID] == nil
         }
@@ -111,7 +128,12 @@ struct SeriesReconciliation {
                     changed = true
                     if moved { renames[row.id] = (row.url, entry.url) }
                     row.url = entry.url
-                    updateContent(of: &row, to: entry.modificationStamp)
+                    if relocation?.userSelected == true && row.fileID != entry.fileID {
+                        row.info = nil
+                        needsProbe.insert(row.id)
+                    } else {
+                        updateContent(of: &row, to: entry.modificationStamp)
+                    }
                 }
             } else {
                 // A new path with the same identity could be a rename out of
@@ -152,13 +174,16 @@ struct SeriesReconciliation {
     }
 
     private mutating func updateContent(of row: inout QueueItem, to stamp: String) {
-        if !Self.sameContent(row.modificationStamp, stamp) {
+        if Self.contentChanged(row.modificationStamp, stamp) {
             invalidated.insert(row.id)
             row.info = nil
             if row.modificationStamp != nil {
                 row.subtitleIndex = nil
                 row.audioIndex = nil
             }
+        } else if row.modificationStamp != stamp {
+            needsProbe.insert(row.id)
+            row.info = nil
         }
         row.modificationStamp = stamp
     }

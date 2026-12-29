@@ -8,6 +8,7 @@ app="$scratch_dir/HTTPChecks.app"
 "$project_dir/scripts/make-test-bundle.sh" "$app" HTTPChecks --media-tools
 binary="$app/Contents/MacOS/HTTPChecks"
 swiftc -parse-as-library -swift-version 5 -module-cache-path "${CLANG_MODULE_CACHE_PATH:-${TMPDIR:-/tmp}/lumacast-http-module-cache}" \
+    "$project_dir/Sources/TVStream/Diagnostics"/*.swift \
     "$project_dir/Sources/TVStream/Localization/InterfaceLanguage.swift" \
     "$project_dir/Sources/TVStream/Networking/HTTP"/*.swift "$project_dir/Sources/TVStream/Media"/*.swift \
     "$project_dir/Tests/Integration/HTTPChecks.swift" -o "$binary"

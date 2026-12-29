@@ -78,6 +78,9 @@ extension MediaTools {
             input += audioDispositions(audio, selected: audioIndex)
             input += captions.outputArguments(mp4: mp4)
             let bitrate = Int(min(24_000_000, max(2_500_000, Double(info.width) * Double(info.height) * 7)))
+            let sourceBytes = (try? source.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            let estimate = EncodingDiskSpace.estimate(source: Int64(sourceBytes), duration: info.duration,
+                                                      bitrate: Double(bitrate) + Double(audio.count) * 384_000)
             let hardware = ["-c:v", "h264_videotoolbox", "-allow_sw", "0", "-profile:v", "high", "-b:v", String(bitrate), "-maxrate:v", "48M"]
             let software = ["-c:v", "libx264", "-profile:v", "high", "-preset", "veryfast", "-crf", "18", "-maxrate:v", "48M",
                             "-bufsize:v", "60M", "-threads:v", workers]
@@ -85,7 +88,7 @@ extension MediaTools {
                 // Faststart relocates the finished MP4 index. An underestimated
                 // front reservation would force encoding the entire movie twice.
                 try await encodeMovie(ffmpeg, arguments: input + options, output: output, indexReservation: nil,
-                                      duration: info.duration, progress: progress)
+                                      estimatedOutputBytes: estimate, duration: info.duration, progress: progress)
             }
             do { try await encode(hardware) }
             catch {

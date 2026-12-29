@@ -9,20 +9,22 @@ final class ManualFileMonitor: @unchecked Sendable {
         let id: UUID
         let url: URL
         let bookmark: Data?
+        let availability: QueueItem.Availability
         let identity: String?
         let modificationStamp: String?
         init(_ row: QueueItem) {
             id = row.id
             url = row.url
             bookmark = row.bookmark
+            availability = row.availability
             identity = row.fileID
             modificationStamp = row.modificationStamp
         }
     }
     enum Change: Sendable {
         case identified(String, stamp: String)
-        case moved(URL, Data?, String)
-        case missing
+        case moved(URL, Data?, String, stamp: String)
+        case missing, offline
         case replaced(String, Data?)
     }
     struct Update: Sendable {
@@ -207,7 +209,10 @@ final class ManualFileMonitor: @unchecked Sendable {
         var changes: [Update] = []
         for (parent, group) in Dictionary(grouping: rows, by: { $0.url.deletingLastPathComponent().standardizedFileURL }) {
             // An inaccessible or unmounted volume is not evidence of a deletion.
-            guard let directory = Self.directory(containing: parent) else { continue }
+            guard let directory = Self.directory(containing: parent) else {
+                for row in group where row.availability != .offline { changes.append(Update(entry: row, change: .offline)) }
+                continue
+            }
             for row in group {
                 if let change = Self.inspect(row, directory: directory) { changes.append(Update(entry: row, change: change)) }
             }
@@ -258,12 +263,8 @@ final class ManualFileMonitor: @unchecked Sendable {
             directories[parent] = volume
             var s = stat()
             guard stat(file.path, &s) == 0, let id = ManualFileMonitor.identity(s, in: volume) else { return (nil, nil) }
-            return (id, ManualFileMonitor.stamp(s))
+            return (id, SeriesDirectoryEntry.stamp(at: file, attributes: s))
         }
-    }
-
-    private static func stamp(_ s: stat) -> String {
-        "\(s.st_size):\(s.st_mtimespec.tv_sec):\(s.st_mtimespec.tv_nsec)"
     }
 
     static func identity(at url: URL) -> String? {
@@ -311,20 +312,20 @@ final class ManualFileMonitor: @unchecked Sendable {
         defer { withExtendedLifetime(scope) {} }
         var s = stat()
         let exists = stat(row.url.path, &s) == 0
-        guard exists || errno == ENOENT else { return nil }
+        guard exists || errno == ENOENT else { return .offline }
         let current = exists ? identity(s, in: directory) : nil
         if exists && current == nil { return nil }
-        if let expected = row.identity, expected.split(separator: ":").first.map(String.init) != directory.volume { return nil }
+        if let expected = row.identity, expected.split(separator: ":").first.map(String.init) != directory.volume { return .offline }
         if let current, current == row.identity {
             if FileAccess.isInTrash(row.url) { return .missing }
-            let revision = stamp(s)
-            return row.modificationStamp == revision ? nil : .identified(current, stamp: revision)
+            let revision = SeriesDirectoryEntry.stamp(at: row.url, attributes: s)
+            return row.availability == .available && row.modificationStamp == revision ? nil : .identified(current, stamp: revision)
         }
         var knownVolume = row.identity != nil
         if let data = row.bookmark {
             let recorded = URL.resourceValues(forKeys: [.volumeUUIDStringKey, .creationDateKey], fromBookmarkData: data)
             if let volume = recorded?.volumeUUIDString {
-                guard volume.lowercased() == directory.volume else { return nil }
+                guard volume.lowercased() == directory.volume else { return .offline }
                 knownVolume = true
             }
             var target = row.url, bookmark: Data? = data
@@ -337,7 +338,8 @@ final class ManualFileMonitor: @unchecked Sendable {
                 defer { withExtendedLifetime(targetScope) {} }
                 if let found = identity(at: target),
                    row.identity.map({ found == $0 }) ?? !bookmarkBirthDiffers(data, at: target) {
-                    return .moved(target, bookmark, found)
+                    guard stat(target.path, &s) == 0 else { return nil }
+                    return .moved(target, bookmark, found, stamp: SeriesDirectoryEntry.stamp(at: target, attributes: s))
                 }
             }
             if row.identity == nil, let current, let birth = recorded?.creationDate,
@@ -351,7 +353,8 @@ final class ManualFileMonitor: @unchecked Sendable {
                 if FileAccess.isInTrash(target) {
                     return current.map { .replaced($0, FileAccess.makeBookmark(row.url)) } ?? .missing
                 }
-                return .moved(target, FileAccess.makeBookmark(target), expected)
+                guard stat(target.path, &s) == 0 else { return nil }
+                return .moved(target, FileAccess.makeBookmark(target), expected, stamp: SeriesDirectoryEntry.stamp(at: target, attributes: s))
             case .uncertain: return nil
             case .absent: break
             }
@@ -360,7 +363,7 @@ final class ManualFileMonitor: @unchecked Sendable {
         if let current {
             // A network client may assign different inode numbers after reconnecting.
             if !directory.local && row.identity != nil { return nil }
-            return row.identity == nil ? .identified(current, stamp: stamp(s)) : .replaced(current, FileAccess.makeBookmark(row.url))
+            return row.identity == nil ? .identified(current, stamp: SeriesDirectoryEntry.stamp(at: row.url, attributes: s)) : .replaced(current, FileAccess.makeBookmark(row.url))
         }
         guard knownVolume, let mounted = Self.directory(containing: row.url.deletingLastPathComponent()),
               mounted.volume == directory.volume, mounted.device == directory.device else { return nil }

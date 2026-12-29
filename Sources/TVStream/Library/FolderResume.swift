@@ -26,6 +26,7 @@ struct SeriesCompletion: Codable {
 
 extension PlayerStore {
     func setWatched(_ watched: Bool, for id: UUID) {
+        guard canEditLibrary else { return }
         guard let i = index(id), self[i].watched != watched else { return }
         queueDisplayRevision &+= 1
         self[i].watched = watched
@@ -96,6 +97,7 @@ extension PlayerStore {
     }
 
     func resumePlayback(in folderID: UUID?, episodeID: UUID? = nil) {
+        guard canEditLibrary else { return }
         let queue = folderID ?? Self.rootQueue
         guard let id = episodeID ?? resumeItems[queue], folderForItem[id] == queue, let asset = item(id) else {
             message = L10n.text("Choose an episode to start watching.")

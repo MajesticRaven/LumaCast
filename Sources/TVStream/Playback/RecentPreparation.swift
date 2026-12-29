@@ -27,42 +27,48 @@ final class RecentPreparation {
         self.availableDiskBytes = availableDiskBytes
     }
 
-    private func hasRoom(for url: URL) -> Bool {
-        (availableDiskBytes(url) ?? 0) >= 8 * 1_024 * 1_024 * 1_024
-    }
+    private var validation: Task<Bool, Never>?
 
-    func remember(_ film: HostedFilm) {
+    @discardableResult
+    func remember(_ film: HostedFilm) -> Task<Bool, Never>? {
         let source = film.source
         guard let settings = source.preparationSettings, source.media.url != settings.url,
-              source.preparedRevision != nil, source.sourceRevision != nil else {
-            if let entry, !hasRoom(for: entry.source.media.url) { clear() }
-            return
-        }
-        guard hasRoom(for: source.media.url) else { clear(); return }
-        let attributes = try? FileManager.default.attributesOfItem(atPath: source.media.url.path)
-        guard let size = (attributes?[.size] as? NSNumber)?.int64Value,
-              size > 0, size <= byteLimit else { return }
+              source.preparedRevision != nil, source.sourceRevision != nil else { return nil }
         clear()
+        let url = source.media.url
+        let check = Task.detached { [availableDiskBytes, byteLimit] in
+            guard (availableDiskBytes(url) ?? 0) >= 8 * 1_024 * 1_024 * 1_024,
+                  let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+                  let size = (attributes[.size] as? NSNumber)?.int64Value else { return false }
+            return size > 0 && size <= byteLimit
+        }
+        validation = check
         entry = Entry(episodeID: film.id, source: source, device: film.device, settings: settings, expiresAt: .now + lifetime)
         expiry = Task { [weak self, lifetime] in
-            do { try await Task.sleep(for: lifetime) } catch { return }
-            guard !Task.isCancelled else { return }
-            self?.clear()
+            if await check.value {
+                do { try await Task.sleep(for: lifetime) } catch { return }
+            }
+            if !Task.isCancelled { self?.clear() }
         }
+        return check
     }
 
-    func take(for settings: PlayerStore.PreparationSettings?, device: RendererDevice, requiresCompatibility: Bool = false) -> FullFilm? {
-        guard let entry else { return nil }
-        guard .now < entry.expiresAt, hasRoom(for: entry.source.media.url) else { clear(); return nil }
-        // Playing an unrelated original requires no temporary space. The delivery
-        // path clears this entry before a request that may write a new copy.
-        guard entry.settings == settings, entry.device == device,
+    func take(for settings: PlayerStore.PreparationSettings?, device: RendererDevice, requiresCompatibility: Bool = false) async -> FullFilm? {
+        guard let entry, let validation, entry.settings == settings, entry.device == device,
               !requiresCompatibility || entry.source.isSamsungCompatibilityCopy else { return nil }
+        let url = entry.source.media.url
+        let free = await Task.detached { [availableDiskBytes] in availableDiskBytes(url) ?? 0 }.value
+        let valid = await validation.value
+        guard !Task.isCancelled, self.validation == validation else { return nil }
         clear()
-        return entry.source.hasCurrentFiles(for: entry.settings) ? entry.source : nil
+        guard valid, .now < entry.expiresAt, free >= 8 * 1_024 * 1_024 * 1_024,
+              await entry.source.hasCurrentFiles(for: entry.settings) else { return nil }
+        return entry.source
     }
 
     func clear() {
+        validation?.cancel()
+        validation = nil
         expiry?.cancel()
         expiry = nil
         entry = nil

@@ -9,6 +9,7 @@ binary="$app/Contents/MacOS/MediaChecks"
 ffmpeg="$app/Contents/Resources/Tools/ffmpeg"
 fixture_dir="$root/Tests/Integration/Fixtures"
 swiftc -swift-version 5 -D LUMACAST_MEDIA_TEST -module-cache-path "${CLANG_MODULE_CACHE_PATH:-${TMPDIR:-/tmp}/lumacast-swift-cache}" \
+    "$root/Sources/TVStream/Diagnostics"/*.swift \
     "$root/Sources/TVStream/Localization/InterfaceLanguage.swift" \
     "$root/Sources/TVStream/Media"/*.swift "$root/Tests/Integration/MediaChecks.swift" -o "$binary"
 printf '1\n00:00:00,000 --> 00:00:00,800\nSubtitle\n' > "$scratch/text.srt"

@@ -435,6 +435,32 @@ struct MediaChecks {
         }
     }
 
+    static func checkPartialMKV(_ directory: URL) async throws {
+        let url = directory.appendingPathComponent("downloading.mkv")
+        let movie = try Data(contentsOf: directory.appendingPathComponent("multi.mkv"))
+        // A downloader can write the end first, so the file already reports its final size.
+        try Data().write(to: url)
+        let writer = try FileHandle(forWritingTo: url)
+        defer { try? writer.close() }
+        try writer.seek(toOffset: UInt64(movie.count - 4096))
+        try writer.write(contentsOf: movie.suffix(4096))
+        do {
+            _ = try await MediaTools.probe(url)
+            throw Failed(reason: "Accepted an MKV with a missing header")
+        } catch let error as MediaFailure {
+            guard error.localizedDescription.contains("Докачайте файл") else {
+                throw Failed(reason: "Missing download guidance: \(error.localizedDescription)")
+            }
+        }
+        try writer.seek(toOffset: 0)
+        try writer.write(contentsOf: movie.dropLast(4096))
+        let info = try await MediaTools.probe(url)
+        guard info.container == "MKV", info.duration > 0, info.audioTracks.count == 2 else {
+            throw Failed(reason: "Completed MKV stayed unreadable")
+        }
+        print("PASS missing MKV header diagnosis and playback metadata after completing the same file")
+    }
+
     static func checkProbeAndAudio(_ directory: URL) async throws {
         let pending = directory.appendingPathComponent("downloading.avi")
         try Data().write(to: pending)
@@ -1126,6 +1152,7 @@ struct MediaChecks {
                 throw Failed(reason: "Native 2160p HDR10+ video should play directly from the original file")
             }
             print("PASS native 2160p HDR10+ direct playback without a temporary copy")
+            try await checkPartialMKV(directory)
             try await checkProbeAndAudio(directory)
             try await checkSamsungAudioConversion(directory)
             try testHDRLabels()

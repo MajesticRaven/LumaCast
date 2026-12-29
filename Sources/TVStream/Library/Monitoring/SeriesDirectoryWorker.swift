@@ -32,8 +32,10 @@ final class SeriesDirectoryWorker: @unchecked Sendable {
 
     private struct Listing: Equatable {
         let id: String
+        let path: String
         var directories: [URL] = []
         var files: [SeriesDirectoryEntry] = []
+        var unreadableFiles: [String] = []
     }
 
     private let root: URL
@@ -239,7 +241,8 @@ final class SeriesDirectoryWorker: @unchecked Sendable {
         if .now() >= subtreeRetryAt {
             for path in lastUnreadable {
                 dirty.insert(path)
-                dirty.insert((path as NSString).deletingLastPathComponent)
+                let parent = (path as NSString).deletingLastPathComponent
+                dirty.insert(parent == listings[root.path]?.path ? root.path : parent)
             }
         }
         do {
@@ -343,6 +346,9 @@ final class SeriesDirectoryWorker: @unchecked Sendable {
             listings.removeValue(forKey: path)
             changed = true
         }
+        for listing in listings.values where !listing.unreadableFiles.isEmpty {
+            unreadable.formUnion(listing.unreadableFiles)
+        }
         if unreadable.isEmpty {
             subtreeRetryDelay = 4
             subtreeRetryAt = .distantFuture
@@ -367,7 +373,19 @@ final class SeriesDirectoryWorker: @unchecked Sendable {
             let order = $0.path.localizedStandardCompare($1.path)
             return order == .orderedSame ? $0.path < $1.path : order == .orderedAscending
         }.map(\.file)
-        let snapshot = SeriesDirectorySnapshot(files: files, rootIdentity: knownRoot, unreadableSubtrees: unreadable)
+        var snapshot = SeriesDirectorySnapshot(files: files, rootIdentity: knownRoot, unreadableSubtrees: unreadable)
+        if !unreadable.isEmpty {
+            // Foundation can enumerate /tmp as /private/tmp. Use the same
+            // spelling as the returned children, even when a subtree is denied.
+            let listedRoot = listings[root.path]?.path ?? root.path
+            let prefix = listedRoot.hasSuffix("/") ? listedRoot : listedRoot + "/"
+            snapshot.unreadableRelativePaths = unreadable.map { path in
+                path.hasPrefix(prefix) ? String(path.dropFirst(prefix.count)) : path
+            }.sorted()
+            if listedRoot != root.path {
+                snapshot.unreadableAliases = Set(snapshot.unreadableRelativePaths.map { root.path + "/" + $0 })
+            }
+        }
         if snapshot != lastSnapshot {
             hasScanned = true
             lastSnapshot = snapshot
@@ -376,9 +394,9 @@ final class SeriesDirectoryWorker: @unchecked Sendable {
     }
 
     private func list(_ directory: URL, identity id: String) throws -> Listing {
-        let keys: Set<URLResourceKey> = [.isDirectoryKey]
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isReadableKey]
         let children = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles])
-        var listing = Listing(id: id)
+        var listing = Listing(id: id, path: children.first?.deletingLastPathComponent().path ?? directory.path)
         var types = VideoExtensionFilter()
         for (index, child) in children.enumerated() {
             if index.isMultiple(of: 128) && stopped.withLock({ $0 }) { throw CancellationError() }
@@ -396,7 +414,11 @@ final class SeriesDirectoryWorker: @unchecked Sendable {
                 let values = try child.resourceValues(forKeys: [.isPackageKey])
                 if values.isPackage != true { listing.directories.append(child) }
             } else if kind == S_IFREG, isVideo {
-                let stamp = "\(s.st_size):\(s.st_mtimespec.tv_sec):\(s.st_mtimespec.tv_nsec)"
+                if try child.resourceValues(forKeys: keys).isReadable == false {
+                    listing.unreadableFiles.append(child.path)
+                    continue
+                }
+                let stamp = SeriesDirectoryEntry.stamp(at: child, attributes: s)
                 let volume: String
                 if let cached = volumes[s.st_dev] { volume = cached }
                 else {

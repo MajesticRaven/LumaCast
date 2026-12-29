@@ -18,12 +18,14 @@ extension PlayerStore {
     }
 
     func play(_ id: UUID? = nil) {
+        guard canEditLibrary else { return }
         guard let selected = item(id ?? selection ?? currentID) else { message = L10n.text("Add a video to the queue."); return }
         remember(selected.id, in: folderForItem[selected.id] ?? displayedQueue)
         startPlayback(of: selected)
     }
 
     func startPlayback(of selected: QueueItem) {
+        guard canEditLibrary else { return }
         if preparingEpisodeID == selected.id { return }
         if let request = waitingStart, request.id == selected.id, device != nil {
             begin(request)
@@ -36,13 +38,13 @@ extension PlayerStore {
                                      resumeRewind: request.resumeRewind) { return }
             setPlayback(true, resume: request)
         } else {
-            let returning = canCancelPreparation && loadingRequest?.id != nil && loadingRequest?.id != selected.id
-                && hosted?.id == selected.id
+            let returning = loadingRequest != nil && loadingRequest?.id != selected.id && hosted?.id == selected.id
             begin(request, keepActiveFilm: returning)
         }
     }
 
     func playRemuxed(_ id: UUID? = nil) {
+        guard canEditLibrary else { return }
         guard let asset = item(id ?? selection ?? currentID),
               !isPreparingPlayback(of: asset, remux: true) else { return }
         let id = asset.id
@@ -51,6 +53,7 @@ extension PlayerStore {
     }
 
     func playOriginal(_ id: UUID? = nil) {
+        guard canEditLibrary else { return }
         guard let i = index(id ?? selection ?? currentID) else { return }
         guard !isPreparingPlayback(of: self[i], remux: false, forceOriginal: true) else { return }
         let id = self[i].id
@@ -72,6 +75,7 @@ extension PlayerStore {
     }
 
     func setSubtitlesEnabled(_ enabled: Bool, for id: UUID) {
+        guard canEditLibrary else { return }
         guard let i = index(id), self[i].subtitlesEnabled != enabled else { return }
         self[i].subtitlesEnabled = enabled
         updatePlaybackSubtitles(for: self[i])
@@ -95,8 +99,13 @@ extension PlayerStore {
     }
 
     func selectSubtitleTrack(_ index: Int?, for id: UUID) {
+        guard canEditLibrary else { return }
         guard let i = self.index(id) else { return }
         if let index, self[i].info?.subtitleTracks.contains(where: { $0.index == index }) != true { return }
+        if hosted?.id == id {
+            hosted?.pendingSubtitleConfirmation = false
+            if message == L10n.text("Subtitles updated.") { message = "" }
+        }
         subtitleChecks.removeValue(forKey: id)?.cancel()
         if subtitleSelectionError?.episode == id { subtitleSelectionError = nil }
         let useAttachment = index == nil && self[i].externalSubtitle != nil
@@ -120,6 +129,7 @@ extension PlayerStore {
             if choosingAttachment { request.forceOriginal = false }
             // Undoing a subtitle-only change before publication can keep the original URI.
             if request.changingSubtitles, let film = hosted, film.id == asset.id,
+               !subtitleFileChanged(asset, on: film),
                subtitleSelection(for: asset, original: request.forceOriginal).resolved(in: asset.info?.subtitleTracks ?? []) == film.source.subtitles {
                 cancelPendingPlayback()
             } else {
@@ -133,16 +143,23 @@ extension PlayerStore {
         _ = applyPendingSubtitles(to: film, playing: phase.playingOrBuffering, preserveLiveState: true)
     }
 
+    private func subtitleFileChanged(_ asset: QueueItem, on film: HostedFilm) -> Bool {
+        guard let attachment = asset.externalSubtitle, let revision = attachment.revision,
+              film.source.subtitles.externalURL == attachment.url else { return false }
+        return revision != film.source.preparationSettings?.subtitleRevision
+    }
+
     @discardableResult
     func applyPendingSubtitles(to film: HostedFilm, playing: Bool, preserveLiveState: Bool,
                                explicitResume: Bool = false, resumeRewind: ResumeRewind = .exact) -> Bool {
         guard let asset = item(film.id) else { return false }
         let original = film.source.forcedOriginal && !film.source.useAttachedSubtitles
         let selection = subtitleSelection(for: asset, original: original)
-        guard selection != film.source.subtitleSelection,
+        let replaced = selection.externalURL != nil && subtitleFileChanged(asset, on: film)
+        guard replaced || selection != film.source.subtitleSelection,
               explicitResume || selection != film.source.deferredSubtitleSelection else { return false }
         let desired = selection.resolved(in: asset.info?.subtitleTracks ?? [])
-        if desired == film.source.subtitles {
+        if !replaced && desired == film.source.subtitles {
             film.source.subtitleSelection = selection
             return false
         }
@@ -169,7 +186,7 @@ extension PlayerStore {
         film.source.useAttachedSubtitles = false
         let original = film.source.forcedOriginal
         let selection = subtitleSelection(for: self[i], original: original)
-        guard selection.resolved(in: self[i].info?.subtitleTracks ?? []) != film.source.subtitles else {
+        guard subtitleFileChanged(self[i], on: film) || selection.resolved(in: self[i].info?.subtitleTracks ?? []) != film.source.subtitles else {
             film.source.subtitleSelection = selection
             return
         }
@@ -187,6 +204,7 @@ extension PlayerStore {
     }
 
     func setExternalSubtitle(_ url: URL?, for id: UUID) {
+        guard canEditLibrary else { return }
         subtitleChecks.removeValue(forKey: id)?.cancel()
         if subtitleSelectionError?.episode == id { subtitleSelectionError = nil }
         guard !shuttingDown, let i = index(id) else { return }
@@ -199,24 +217,31 @@ extension PlayerStore {
             let access = FileAccess(url)
             defer { withExtendedLifetime(access) {} }
             var failure: Error?
-            do { try await MediaTools.validateExternalSubtitle(url) }
+            var attachment: SubtitleAttachment?
+            do {
+                try await MediaTools.validateExternalSubtitle(url)
+                attachment = try await Task.detached {
+                    var value = SubtitleAttachment(url: url, bookmark: FileAccess.makeBookmark(url))
+                    value.revision = try await Self.readRevision(url)
+                    return value
+                }.value
+            }
             catch { failure = error }
             guard !Task.isCancelled, let self else { return }
             self.subtitleChecks[id] = nil
             guard !self.shuttingDown, let i = self.index(id), self[i].url == videoURL else { return }
             if let failure {
-                self.subtitleSelectionError = (id, Self.failureMessage(failure, fallback: L10n.text("Couldn’t read the subtitle file.")))
+                self.subtitleSelectionError = (id, Self.failureMessage(failure, fallback: L10n.text("Couldn’t read the subtitle file."), event: "subtitles.read"))
                 return
             }
-            self.updateSubtitleAttachment(SubtitleAttachment(url: url, bookmark: FileAccess.makeBookmark(url)), at: i)
+            self.updateSubtitleAttachment(attachment, at: i)
         }
     }
 
     private func updateSubtitleAttachment(_ attachment: SubtitleAttachment?, at i: ItemIndex) {
         var row = self[i]
         let choose = attachment != nil
-        let original = hosted?.id == row.id && hosted?.source.forcedOriginal == true
-        guard row.externalSubtitle?.url != attachment?.url || (choose && (row.subtitleIndex != nil || original)) else { return }
+        guard choose || row.externalSubtitle != nil else { return }
         row.externalSubtitle = attachment
         if choose { row.subtitleIndex = nil }
         self[i] = row
@@ -225,6 +250,7 @@ extension PlayerStore {
     }
 
     func selectAudio(_ stream: Int?, inheritFromFolder: Bool = false) {
+        guard canEditLibrary else { return }
         guard let i = index(selection) else { return }
         if let stream, self[i].info?.audioTracks.contains(where: { $0.index == stream }) != true { return }
         let old = self[i]
@@ -330,12 +356,26 @@ extension PlayerStore {
         }
     }
 
+    func offerStreamRestart(_ film: HostedFilm) {
+        guard hosted === film, let asset = activeItem, film.id == asset.id else { return }
+        let original = film.source.forcedOriginal && !film.source.useAttachedSubtitles
+        restartRequest = StartRequest(id: asset.id, remux: !original && asset.wantsRemux, desiredPlaying: true,
+                                      forceOriginal: original, samsungCompatibilityCopy: film.isSamsungCompatibilityCopy,
+                                      restartingStream: true)
+    }
+
+    func restartStream() {
+        guard let restartRequest, currentID == restartRequest.id else { return }
+        begin(restartRequest)
+    }
+
     func restartFromBeginning() {
         guard canRestartFromBeginning, let id = hosted?.id, id == currentID else { return }
         playFromBeginning(id)
     }
 
     func playFromBeginning(_ id: UUID) {
+        guard canEditLibrary else { return }
         guard let asset = item(id), preparingEpisodeID != id else { return }
         remember(id, in: folderForItem[id] ?? displayedQueue)
         let film = hosted.flatMap { $0.id == id ? $0 : nil }
@@ -350,6 +390,7 @@ extension PlayerStore {
     }
 
     func begin(_ request: StartRequest, consent: Takeover? = nil, keepActiveFilm: Bool = false) {
+        guard canEditLibrary else { return }
         guard let asset = item(request.id) else { return }
         guard let target = device else {
             cancelNextEpisode()
@@ -370,14 +411,21 @@ extension PlayerStore {
         beginPreparation()
         serial(ticket) { [weak self] in
             guard let self else { return }
-            defer { if generation == ticket { loadingRequest = nil } }
+            defer {
+                if generation == ticket {
+                    stopWatchingSkip()
+                    loadingRequest = nil
+                }
+            }
             do {
                 // Verify the local source before asking to interrupt another TV session.
-                guard let source = await assetForReading(request.id) else { return }
+                guard let source = await assetForReading(request.id) else { throw CancellationError() }
+                try checked(ticket)
                 guard await FileAccess.canRead(source.url) else {
                     throw PlaybackError(L10n.text("The file “\(asset.title)” is unavailable. In Finder, check that the folder is accessible and the file is still there."))
                 }
                 try checked(ticket)
+                try await verifyTarget(target, ticket: ticket)
                 let state = try await UPnP.status(target)
                 guard alive(ticket) else { return }
                 guard mayLoadNextEpisode(request.nextEpisode, receiver: state) else { return }
@@ -399,12 +447,18 @@ extension PlayerStore {
                     loadingRequest = nil
                     restartWithCurrentTracks(i)
                 }
-            } catch is CancellationError { }
-            catch {
+            } catch {
                 guard alive(ticket) else { return }
+                // A dependency can abort without the user cancelling this request.
+                // Only a still-pending start needs recovery. Autoplay may already have ended.
+                if error is CancellationError {
+                    guard phase == .preparing else { return }
+                    RuntimeLog.shared.record("playback.interrupted-preparation")
+                }
                 phase = .failed
-                message = Self.failureMessage(error, fallback: L10n.text("Couldn’t start the video. Try again."))
+                message = Self.failureMessage(error, fallback: L10n.text("Couldn’t start the video. Try again."), event: "playback.start")
                 if Self.isFormatRejection(error), let staged = hosted, staged !== prior, staged.id == request.id {
+                    RuntimeLog.shared.record("playback.format-rejected")
                     Self.log.error("renderer rejected \(staged.prepared.mediaInfo.videoDescription, privacy: .public), MIME=\(staged.mimeType, privacy: .public)")
                     if retryRejectedFormat(staged, playing: request.desiredPlaying) { return }
                     message += " " + staged.formatDescription
@@ -417,11 +471,20 @@ extension PlayerStore {
                     wantsPlay = false
                 } else if let old = hosted, old === prior {
                     restoreActiveSubtitleSetting(request, from: old)
-                    monitorAfterFailure(old, ticket: ticket)
+                    if request.changingSubtitles {
+                        subtitleSelectionError = (request.id, message)
+                        if old.playbackConfirmed { phase = wantsPlay ? .playing : .paused }
+                    }
+                    if !request.restartingStream { monitorAfterFailure(old, ticket: ticket) }
                 } else if let staged = hosted {
                     // A partially accepted load must not trigger reconnect retries on a rejected format.
                     await stopOwned(staged)
                     if alive(ticket) { hosted = nil }
+                }
+                // A failed load may already have retired the old HTTP resource.
+                // Keep the confirmed bookmark and recheck ownership on every retry.
+                if alive(ticket), request.restartingStream, currentID == request.id, device == target {
+                    restartRequest = request
                 }
             }
         }
@@ -492,9 +555,13 @@ extension PlayerStore {
                 }
                 if play {
                     if actual.state != "PLAYING" && actual.state != "TRANSITIONING" {
+                        try await self.verifyTarget(film.device, ticket: ticket)
                         try await UPnP.play(film.device)
                     }
-                } else { try await UPnP.pause(film.device) }
+                } else {
+                    try await self.verifyTarget(film.device, ticket: ticket)
+                    try await UPnP.pause(film.device)
+                }
                 try self.checked(ticket)
                 self.wantsPlay = play
                 self.recordReceiverClock(actual, for: film)
@@ -505,7 +572,7 @@ extension PlayerStore {
                 self.startPolling(film, ticket: ticket)
             } catch {
                 if self.alive(ticket) {
-                    self.message = Self.failureMessage(error, fallback: L10n.text("Couldn’t complete the command. Check the connection to the TV."))
+                    self.message = Self.failureMessage(error, fallback: L10n.text("Couldn’t complete the command. Check the connection to the TV."), event: "tv.command")
                     self.monitorAfterFailure(film, ticket: ticket)
                 }
             }
@@ -542,12 +609,13 @@ extension PlayerStore {
                 self.phase = result.playing ? .playing : .paused
                 self.wantsPlay = result.playing
                 self.message = result.film.prepared.subtitleNotice ?? ""
+                self.confirmSubtitleUpdate(result.film)
                 self.checkpointProgress()
                 self.scheduleSave()
                 self.startPolling(result.film, ticket: ticket)
             } catch {
                 guard self.alive(ticket) else { return }
-                self.message = Self.failureMessage(error, fallback: L10n.text("Couldn’t skip to that position. Try again."))
+                self.message = Self.failureMessage(error, fallback: L10n.text("Couldn’t skip to that position. Try again."), event: "playback.seek")
                 if self.hosted === film {
                     self.phase = self.wantsPlay ? .playing : .paused
                     self.startPolling(film, ticket: ticket)
@@ -562,18 +630,38 @@ extension PlayerStore {
     }
 
     private func adjacentItem(_ delta: Int) -> QueueItem? {
-        guard let i = index(currentID ?? selection), let queue = queues[i.queue],
+        // The TV can still be playing A while the transport bar already shows B.
+        guard let i = index(preparingEpisodeID ?? currentID ?? selection), let queue = queues[i.queue],
               queue.indices.contains(i.row + delta) else { return nil }
         return queue[i.row + delta]
     }
 
     func canSkip(_ delta: Int) -> Bool {
-        phase != .reconnecting && !requiresTakeover && adjacentItem(delta) != nil
+        canEditLibrary && phase != .reconnecting && !requiresTakeover && adjacentItem(delta) != nil
     }
 
     func skip(_ delta: Int) {
         guard canSkip(delta), let next = adjacentItem(delta) else { return }
         play(next.id)
+        if phase == .preparing, loadingRequest?.id == next.id { watchSkip(ticket: generation) }
+    }
+
+    func watchSkip(ticket: Int) {
+        stopWatchingSkip()
+        let timeout = skipPreparationTimeout
+        skipDeadline = Task { [weak self] in
+            do { try await Task.sleep(for: timeout) }
+            catch { return }
+            guard let self, self.alive(ticket), self.phase == .preparing, self.loadingRequest != nil else { return }
+            RuntimeLog.shared.record("playback.skip.timeout")
+            self.cancelPendingPlayback()
+            self.message = L10n.text("The operation timed out. Try opening the file again.")
+        }
+    }
+
+    func stopWatchingSkip() {
+        skipDeadline?.cancel()
+        skipDeadline = nil
     }
 
     func monitorAfterFailure(_ film: HostedFilm, ticket: Int) {

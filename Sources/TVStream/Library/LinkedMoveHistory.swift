@@ -221,23 +221,32 @@ extension PlayerStore {
         return a != b && !a.hasPrefix(bPrefix) && !b.hasPrefix(aPrefix)
     }
 
+    func indexLinkedRows(_ rows: [QueueItem], in queue: UUID) {
+        indexedRoots.insert(queue)
+        for row in rows {
+            if let key = row.fileID { linkedByIdentity[key, default: []].insert(row.id) }
+        }
+    }
+
     // A destination can be observed first. Record only physically identical files from a
     // different path. Distinguish existing hard links on the utility executor, never on the UI thread.
     func watchLinkedArrivals(_ newRows: [QueueItem], in destination: UUID) {
         guard !newRows.isEmpty else { return }
-        let needed = Set(newRows.compactMap(\.fileID))
-        var sources: [String: [QueueItem]] = [:]
-        for folder in folders where folder.directoryURL != nil && folder.id != destination {
-            let matches = (queues[folder.id] ?? []).filter { $0.fileID.map(needed.contains) == true }
-            guard !matches.isEmpty, independentLinkedRoots(folder.id, destination) else { continue }
-            for row in matches {
-                if let fileID = row.fileID { sources[fileID, default: []].append(row) }
-            }
+        for folder in folders where folder.directoryURL != nil && !indexedRoots.contains(folder.id) {
+            indexLinkedRows(queues[folder.id] ?? [], in: folder.id)
         }
+        let counts = Dictionary(grouping: newRows, by: \.fileID)
         var checks: [(LinkedArrival, URL, String)] = []
         for row in newRows {
-            guard let key = row.fileID, let candidates = sources[key], candidates.count == 1,
-                  let source = candidates.first, source.url.standardizedFileURL != row.url.standardizedFileURL else { continue }
+            guard let key = row.fileID, counts[key]?.count == 1, let ids = linkedByIdentity[key] else { continue }
+            guard !ids.contains(where: { $0 != row.id && folderForItem[$0] == destination }) else { continue }
+            let candidates = ids.compactMap { id -> QueueItem? in
+                guard let folder = folderForItem[id], folder != destination,
+                      let source = item(id), source.fileID == key, independentLinkedRoots(folder, destination) else { return nil }
+                return source
+            }
+            guard candidates.count == 1, let source = candidates.first,
+                  source.url.standardizedFileURL != row.url.standardizedFileURL else { continue }
             let receipt = LinkedArrival(source: folderForItem[source.id], sourceID: source.id, destination: destination, newID: row.id, date: Date())
             linkedMoves.note(receipt)
             checks.append((receipt, source.url, key))
@@ -297,6 +306,8 @@ extension PlayerStore {
         let adopted = move.relocated(to: provisional)
         forgetLocation(of: provisional.id)
         self[i] = adopted
+        indexLinkedRows([adopted], in: i.queue)
+        trackRevisions[i.queue, default: 0] &+= 1
         folderForItem[adopted.id] = i.queue
         finishLinkedMove(move, replacing: provisional.id, with: adopted, in: i.queue)
         if displayedQueue == i.queue { queueDisplayRevision &+= 1 }

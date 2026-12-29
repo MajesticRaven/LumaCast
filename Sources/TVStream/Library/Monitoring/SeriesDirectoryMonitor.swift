@@ -5,6 +5,23 @@ struct SeriesDirectoryEntry: Equatable, Sendable {
     let url: URL
     let fileID: String?
     let modificationStamp: String
+
+    // A rename, chmod or extra hard link changes ctime without changing media.
+    // Ask the filesystem for its write generation, even when mtime was restored.
+    static func stamp(at url: URL, attributes s: stat) -> String {
+        let payload = "v3:\(s.st_size):\(s.st_mtimespec.tv_sec):\(s.st_mtimespec.tv_nsec)"
+        var query = attrlist()
+        query.bitmapcount = UInt16(ATTR_BIT_MAP_COUNT)
+        query.commonattr = attrgroup_t(ATTR_CMN_GEN_COUNT)
+        var result = (length: UInt32(0), generation: UInt32(0))
+        if getattrlist(url.path, &query, &result, 8, UInt32(FSOPT_ATTR_CMN_EXTENDED)) == 0,
+           result.length == 8, result.generation != 0 {
+            return "\(payload):g\(result.generation)"
+        }
+        // A metadata-only event is ambiguous on a volume without a write
+        // counter. Reprobe there without dropping choices or stopping the TV.
+        return "\(payload):c\(s.st_ctimespec.tv_sec).\(s.st_ctimespec.tv_nsec)"
+    }
 }
 
 struct SeriesDirectorySnapshot: Equatable, Sendable {
@@ -12,6 +29,8 @@ struct SeriesDirectorySnapshot: Equatable, Sendable {
     var rootIdentity: LinkedRootIdentity? = nil
     var removedRoot = false
     var unreadableSubtrees: Set<String> = []
+    var unreadableRelativePaths: [String] = []
+    var unreadableAliases: Set<String> = []
 }
 
 // A season often contains an SRT or an NFO for every video. Ask Launch Services

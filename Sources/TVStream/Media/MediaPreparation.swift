@@ -61,11 +61,7 @@ extension MediaTools {
         do {
             let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
             let disk = try fm.attributesOfFileSystem(forPath: directory.path)
-            if let free = (disk[.systemFreeSize] as? NSNumber)?.int64Value,
-               free < Int64(size) + 32 * 1_024 * 1_024 {
-                let requiredSpace = Int64(size).formatted(.byteCount(style: .file).locale(InterfaceLanguage.active.locale))
-                throw MediaFailure(L10n.text("The temporary copy needs about \(requiredSpace). Free up space on your Mac."))
-            }
+            let estimate = EncodingDiskSpace.estimate(source: Int64(size))
             let keepingCaptions = !captions.tracks.isEmpty && selectTrack
             let preserveTracks = srt != nil || changeCaptions || convertAudioForSamsung || keepingCaptions || info.container == "MOV"
             func container(remux: Bool) -> (ext: String, kept: Bool) {
@@ -128,7 +124,8 @@ extension MediaTools {
             let index = movieIndexReservation(duration: info.duration, video: keepAllVideo ? info.videoStreamCount : 1,
                                              audio: mappedAudio.count, subtitles: captions.tracks.count + (srt == nil ? 0 : 1), mediaBytes: Int64(size))
             let sourceDigest = try await encodeMovie(ffmpeg, arguments: arguments, output: output, indexReservation: index,
-                                                     writeColor: colorTagged, videoHashOutput: hashOutput, duration: info.duration, progress: progress)
+                                                     writeColor: colorTagged, videoHashOutput: hashOutput,
+                                                     estimatedOutputBytes: estimate, duration: info.duration, progress: progress)
             let outputRevision = verifyVideo ? try fileRevision(output) : nil
             let result = try await probe(output)
             guard info.videoCodec == result.videoCodec, info.width == result.width, info.height == result.height,

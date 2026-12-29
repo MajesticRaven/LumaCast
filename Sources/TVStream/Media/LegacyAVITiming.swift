@@ -22,12 +22,14 @@ extension MediaTools {
             }
         }
         guard packed else { return nil }
-        if let freeSpace, fileSize > (freeSpace - 32 * 1024 * 1024) / 2 {
-            throw MediaFailure(L10n.text("Preparing this AVI needs space for about two copies of the movie. Free up space on your Mac."))
+        if let freeSpace {
+            let estimate = EncodingDiskSpace.estimate(source: fileSize)
+            _ = try EncodingDiskSpace.spare(available: freeSpace, estimatedOutputBytes: min(estimate, Int64.max / 2) * 2)
         }
         let unpacked = directory.appendingPathComponent("unpacked.avi")
-        _ = try await ToolCommand.run(ffmpeg, input + ["-i", source.path, "-map", "0", "-c", "copy", "-copy_unknown",
-            "-bsf:" + stream, "mpeg4_unpack_bframes", unpacked.path])
+        try await encodeMovie(ffmpeg, arguments: input + ["-progress", "pipe:1", "-i", source.path, "-map", "0", "-c", "copy", "-copy_unknown",
+            "-bsf:" + stream, "mpeg4_unpack_bframes"], output: unpacked, indexReservation: nil,
+            estimatedOutputBytes: EncodingDiskSpace.estimate(source: fileSize), duration: info.duration)
         return unpacked
     }
 }

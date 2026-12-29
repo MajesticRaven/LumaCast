@@ -11,13 +11,13 @@ extension FocusedValues {
     }
 }
 
-private extension PlayerStore {
-    func canMoveSelectedRow(_ offset: Int) -> Bool {
-        guard selectedFolder?.directoryURL == nil, let location = index(selection), location.queue == displayedQueue else { return false }
+extension PlayerStore {
+    fileprivate func canMoveSelectedRow(_ offset: Int) -> Bool {
+        guard canEditLibrary, selectedFolder?.directoryURL == nil, let location = index(selection), location.queue == displayedQueue else { return false }
         return items.indices.contains(location.row + offset)
     }
 
-    func moveSelectedRow(_ offset: Int) {
+    fileprivate func moveSelectedRow(_ offset: Int) {
         guard let location = index(selection), location.queue == displayedQueue,
               items.indices.contains(location.row + offset) else { return }
         move(from: IndexSet(integer: location.row), to: location.row + offset + (offset > 0 ? 1 : 0))
@@ -33,7 +33,7 @@ struct QueueCommands: Commands {
     @FocusedValue(\.episodeListFilter) private var filter
 
     private var canRemoveSelection: Bool {
-        guard store.selectedFolder?.directoryURL == nil, let selected = store.selectedItem else { return false }
+        guard store.canEditLibrary, store.selectedFolder?.directoryURL == nil, let selected = store.selectedItem else { return false }
         return filter?.matches(selected) != false
     }
 
@@ -41,13 +41,13 @@ struct QueueCommands: Commands {
         CommandGroup(after: .newItem) {
             Button(store.importVideosTitle + "…") { pickFiles(store: store) }
                 .keyboardShortcut("o", modifiers: .command)
-                .disabled(store.selectedFolder?.directoryURL != nil)
+                .disabled(!store.canEditLibrary || store.selectedFolder?.directoryURL != nil)
             Button(L10n.text("New Folder…")) {
                 NotificationCenter.default.post(name: .lumaCastNewFolder, object: nil)
-            }.keyboardShortcut("n", modifiers: [.command, .shift])
+            }.keyboardShortcut("n", modifiers: [.command, .shift]).disabled(!store.canEditLibrary)
             Button(FolderAction.linkMenuTitle) {
                 NotificationCenter.default.post(name: .lumaCastLinkFolder, object: nil)
-            }.keyboardShortcut("o", modifiers: [.command, .shift])
+            }.keyboardShortcut("o", modifiers: [.command, .shift]).disabled(!store.canEditLibrary)
         }
         CommandMenu(L10n.text("Queue")) {
             Button(L10n.text("Move Up")) { store.moveSelectedRow(-1) }
@@ -92,13 +92,14 @@ struct PlaybackCommands: Commands {
             Divider()
             Button(L10n.text("Refresh TV List")) { store.refreshDevices() }
                 .keyboardShortcut("r", modifiers: .command)
+                .disabled(!store.canEditLibrary)
         }
     }
 }
 
 extension PlayerStore {
     var canUsePrimaryTransport: Bool {
-        !isBusy && !requiresTakeover && (currentID != nil || selection != nil || !items.isEmpty)
+        canEditLibrary && !isBusy && !requiresTakeover && (currentID != nil || selection != nil || !items.isEmpty)
     }
 
     var primaryTransportTitle: String {

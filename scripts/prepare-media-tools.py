@@ -5,9 +5,11 @@ An already prepared Vendor/MediaTools directory is sufficient for subsequent
 offline builds. No network requests or changes to the installed tools are made.
 """
 import argparse
+import ctypes
 import json
 import os
 import re
+import runpy
 import shutil
 import subprocess
 import sys
@@ -150,33 +152,75 @@ def prepare(destination):
                 kegs.add(ancestor)
                 break
     copy_keg_provenance(kegs, notices)
-    (notices/"media-libraries.txt").write_text("\n".join(sorted(p.name for p in libs.iterdir()))+"\n", encoding="utf-8")
+    (notices/"media-libraries.txt").write_text("".join(f"{p.name}\n" for p in sorted(libs.iterdir())), encoding="utf-8")
     min_version = max(versions, key=lambda v: tuple(map(int, v.split("."))), default="13.0")
+    # Validate in the final relative loader layout before advertising a complete cache.
+    version_header = runpy.run_path(str(Path(__file__).with_name("build-info.py")))["version_header"]
+    headers = {}
+    with tempfile.TemporaryDirectory(dir=destination) as scratch:
+        contents = Path(scratch)
+        (contents / "Frameworks").symlink_to(libs, target_is_directory=True)
+        tools = contents / "Resources" / "Tools"
+        shutil.copytree(binaries, tools)
+        for name in ("ffmpeg", "ffprobe"):
+            tool = tools / name
+            subprocess.run(["codesign", "--verify", "--strict", tool], check=True)
+            subprocess.run(["lipo", tool, "-verify_arch", "arm64"], check=True)
+            headers[name] = version_header(name, subprocess.check_output([tool, "-version"], timeout=60))
+            if not headers[name]:
+                raise RuntimeError(f"Invalid staged {name}")
     (notices/"media-build.json").write_text(json.dumps({
-        "architecture":"arm64", "minimumOSOfTools":min_version, "ffmpeg":run(str(next(iter(tool_sources))),"-version").splitlines()[0],
-        "libraries":len(seen)-len(tool_sources)
+        "architecture": "arm64", "minimumOSOfTools": min_version, "ffmpeg": headers["ffmpeg"],
+        "libraries": len(seen)-len(tool_sources)
     }, indent=2)+"\n", encoding="utf-8")
     (destination/".complete").write_text("1\n")
     print(f"Prepared {len(seen)} Mach-O files, {len(kegs)} component notices. Minimum macOS {min_version}.", flush=True)
 
 
+def publish(staged, destination, refresh):
+    # Darwin renamex_np preserves a complete old payload at staged on refresh.
+    # Refuse to overwrite a cache created concurrently during initial staging.
+    rename_swap, rename_excl = 2, 4
+    libc = ctypes.CDLL(None, use_errno=True)
+    flags = rename_swap if refresh else rename_excl
+    if libc.renamex_np(os.fsencode(staged), os.fsencode(destination), flags) != 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination", type=Path)
-    dest = parser.parse_args().destination.resolve()
-    if (dest/".complete").is_file():
+    parser.add_argument("--refresh", action="store_true", help="Replace a complete cache after validating the new tools")
+    args = parser.parse_args()
+    if args.destination.is_symlink():
+        raise SystemExit("Media cache must be a directory")
+    dest = args.destination.resolve()
+    complete = (dest/".complete").is_file()
+    if complete and not args.refresh:
         print(dest)
         return
-    if dest.exists():
+    if dest.exists() and not complete:
         raise SystemExit(f"Destination already exists and is incomplete: {dest}")
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    temp = Path(tempfile.mkdtemp(prefix=dest.name+"-", dir=dest.parent))
+    temp = None
+    action = "stage"
     try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        temp = Path(tempfile.mkdtemp(prefix=dest.name+"-", dir=dest.parent))
         prepare(temp)
-        temp.rename(dest)
-    except Exception:
-        shutil.rmtree(temp, ignore_errors=True)
-        raise
+        action = "publish"
+        publish(temp, dest, complete)
+    except subprocess.SubprocessError as error:
+        command = Path(error.cmd[0]).name
+        tool = next((Path(arg).name for arg in error.cmd if Path(arg).name in ("ffmpeg", "ffprobe")), None)
+        target = f" for {tool}" if tool and tool != command else ""
+        raise SystemExit(f"Cannot {action} media tools: {command} failed{target}") from error
+    except (OSError, RuntimeError) as error:
+        reason = error.strerror if isinstance(error, OSError) else str(error)
+        raise SystemExit(f"Cannot {action} media tools: {reason}") from error
+    finally:
+        if temp is not None and temp.exists():
+            shutil.rmtree(temp, ignore_errors=True)
 
 
 if __name__ == "__main__":

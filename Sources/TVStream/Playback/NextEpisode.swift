@@ -104,6 +104,7 @@ extension PlayerStore {
                 guard let state = try? await UPnP.status(staged.device), self.alive(ticket),
                       self.owns(state, staged), self.occupied(state) else { return }
                 // A failed Load can still start decoding. Stop only the exact attempted URI.
+                guard (try? await self.verifyTarget(staged.device, ticket: ticket)) != nil else { return }
                 try? await UPnP.stop(staged.device)
             }
         }

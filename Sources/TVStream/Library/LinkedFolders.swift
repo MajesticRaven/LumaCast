@@ -1,6 +1,25 @@
 import Foundation
 
 extension PlayerStore {
+    struct PartialListing: Equatable {
+        let videoCount: Int
+        let unreadable: [String]
+
+        init?(snapshot: SeriesDirectorySnapshot?) {
+            guard let snapshot, !snapshot.unreadableSubtrees.isEmpty else { return nil }
+            // Only count this scan's readable entries. The queue may also
+            // contain older rows retained while a subtree is inaccessible.
+            videoCount = snapshot.files.count
+            unreadable = snapshot.unreadableRelativePaths
+        }
+
+        func text(for folder: String) -> String {
+            let count = L10n.text("\(videoCount) videos")
+            let paths = unreadable.joined(separator: ", ")
+            return "\(folder) · \(count)\n\(L10n.text("Unreadable")) (\(unreadable.count)) · \(paths)"
+        }
+    }
+
     func refreshLinkedFolder(_ id: UUID) {
         monitors[id]?.refresh()
         if id == displayedQueue, !failedProbeIDs.isEmpty {
@@ -10,11 +29,13 @@ extension PlayerStore {
     }
 
     func refreshLinkedFolders(afterActivation: Bool = false) {
+        guard canEditLibrary else { return }
         manualFileMonitor?.refresh(afterActivation: afterActivation)
         for monitor in monitors.values { monitor.refresh(afterActivation: afterActivation) }
     }
 
     func locateLinkedFolder(_ id: UUID, at url: URL) {
+        guard canEditLibrary else { return }
         guard url.isFileURL, let folder = folders.first(where: { $0.id == id }), folder.directoryURL != nil else { return }
         guard !FileAccess.isInTrash(url) else {
             message = L10n.text("Restore the folder from the Trash first.")
@@ -35,6 +56,7 @@ extension PlayerStore {
     }
 
     func startMonitoring(_ folder: SeriesFolder, at destination: URL? = nil) {
+        guard canEditLibrary else { return }
         guard let oldRoot = folder.directoryURL else { return }
         let url = destination ?? oldRoot
         let bookmark = destination == nil ? folder.bookmark : FileAccess.makeBookmark(url) ?? folder.bookmark
@@ -58,6 +80,8 @@ extension PlayerStore {
             startMonitoring(latest, at: moved)
         }) { [weak self] snapshot in
             guard let self, !shuttingDown, let index = folders.firstIndex(where: { $0.id == folder.id }) else { return }
+            let partial = PartialListing(snapshot: snapshot)
+            if partialListings[folder.id] != partial { partialListings[folder.id] = partial }
             guard let snapshot else {
                 if !unavailableFolders.contains(folder.id) { unavailableFolders.insert(folder.id) }
                 return
@@ -107,6 +131,7 @@ extension PlayerStore {
         cancelPlaybackForChangedItems(ids)
         for id in ids { forgetLocation(of: id) }
         queues[queue] = []
+        trackRevisions[queue, default: 0] &+= 1
         resumeItems[queue] = nil
         completedSeries[queue] = nil
         remember(nil, in: queue)
@@ -143,8 +168,11 @@ extension PlayerStore {
             for row in outgoing {
                 linkedMoves.add(LinkedMove(source: queue, row: row, wasResume: resumeItems[queue] == row.id))
             }
+            let incoming = rows.filter { change.inserted.contains($0.id) }
+            let counts = Dictionary(grouping: incoming, by: \.fileID)
             for i in rows.indices where change.inserted.contains(rows[i].id) {
                 let discovered = rows[i]
+                guard counts[discovered.fileID]?.count == 1 else { continue }
                 if let transfer = linkedMoves.take(discovered, in: queue, eligible: { independentLinkedRoots($0, queue) }) {
                     rows[i] = transfer.relocated(to: discovered)
                     movedHere.append((transfer, discovered.id, rows[i]))
@@ -164,6 +192,9 @@ extension PlayerStore {
         for id in change.removed { forgetLocation(of: id) }
         for row in rows { folderForItem[row.id] = queue }
         queues[queue] = rows
+        indexLinkedRows(rows, in: queue)
+        trackRevisions[queue, default: 0] &+= 1
+        failedProbeIDs.subtract(change.needsProbe)
         handleRewrittenMedia(change.invalidated)
         if !movedHere.isEmpty { persistence.forgetHistory(Set(movedHere.map { $0.0.episode.id })) }
         for (transfer, provisional, row) in movedHere {

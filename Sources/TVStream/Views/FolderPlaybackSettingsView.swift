@@ -48,23 +48,22 @@ struct FolderPlaybackSettingsView: View {
 
     private final class TrackScan: ObservableObject {
         @Published var result: ScanResult?
+        @Published var processed = 0
+        @Published var attempt = 0
     }
 
     private struct ScanResult {
         let input: ScanInput
         let options: FolderTrackOptions?
+        let error: String?
     }
 
     private struct ScanInput: Hashable {
-        struct Video: Hashable {
-            let id: UUID
-            let url: URL
-            let revision: String?
-        }
-
         let queue: UUID
         let offline: Bool
-        let videos: [Video]
+        let revision: Int
+        let count: Int
+        let attempt: Int
     }
 
     static func languageName(_ code: String) -> String { PlaybackLanguagePicker.languageName(code) }
@@ -92,9 +91,8 @@ struct FolderPlaybackSettingsView: View {
     }
 
     private var scanInput: ScanInput {
-        ScanInput(queue: queue, offline: store.folderUnavailable(queue), videos: (store.queues[queue] ?? []).map {
-            ScanInput.Video(id: $0.id, url: $0.url, revision: $0.modificationStamp)
-        })
+        ScanInput(queue: queue, offline: store.folderUnavailable(queue), revision: store.trackRevisions[queue] ?? 0,
+                  count: store.queues[queue]?.count ?? 0, attempt: scan.attempt)
     }
 
     var body: some View {
@@ -106,7 +104,7 @@ struct FolderPlaybackSettingsView: View {
             Text(name).font(.headline).lineLimit(2)
             Form {
                 trackMenu(L10n.text("Audio"), tracks: options?.audio ?? [], selected: settings.audioTrack,
-                          legacyLanguage: settings.audioLanguage, defaultTitle: L10n.text("Auto"), finished: finished,
+                          legacyLanguage: settings.audioLanguage, defaultTitle: L10n.text("Auto"), finished: options != nil,
                           identifier: "folder-audio-language") { track in
                     guard track == nil || !input.offline && input == scanInput else { return }
                     var update = store.folderPlaybackSettings[queue] ?? .init()
@@ -115,7 +113,7 @@ struct FolderPlaybackSettingsView: View {
                     store.setFolderSettings(update, in: queue)
                 }
                 trackMenu(L10n.text("Subtitles"), tracks: options?.subtitles ?? [], selected: settings.subtitleTrack,
-                          legacyLanguage: settings.subtitleLanguage, defaultTitle: inheritedSubtitleTitle, finished: finished,
+                          legacyLanguage: settings.subtitleLanguage, defaultTitle: inheritedSubtitleTitle, finished: options != nil,
                           identifier: "folder-subtitle-language") { track in
                     guard track == nil || !input.offline && input == scanInput else { return }
                     var update = store.folderPlaybackSettings[queue] ?? .init()
@@ -133,7 +131,7 @@ struct FolderPlaybackSettingsView: View {
             .pickerStyle(.menu)
             if input.offline {
                 Text(L10n.text("Folder unavailable.")).font(.caption).foregroundStyle(.secondary)
-            } else if !input.videos.isEmpty {
+            } else if input.count > 0 {
                 scanStatus(finished: finished, options: options)
             }
         }
@@ -141,9 +139,18 @@ struct FolderPlaybackSettingsView: View {
         .frame(width: 490)
         .task(id: input) {
             guard !input.offline else { return }
-            let options = try? await store.commonTracks(in: input.queue, ids: input.videos.map(\.id))
-            guard !Task.isCancelled, input == scanInput else { return }
-            scan.result = ScanResult(input: input, options: options)
+            scan.processed = 0
+            let ids = (store.queues[input.queue] ?? []).map(\.id)
+            do {
+                let options = try await store.commonTracks(in: input.queue, ids: ids) { count in
+                    if !Task.isCancelled, input == scanInput { scan.processed = count }
+                }
+                guard !Task.isCancelled, input == scanInput else { return }
+                scan.result = ScanResult(input: input, options: options, error: nil)
+            } catch {
+                guard !Task.isCancelled, input == scanInput else { return }
+                scan.result = ScanResult(input: input, options: nil, error: error.localizedDescription)
+            }
         }
     }
 
@@ -153,7 +160,8 @@ struct FolderPlaybackSettingsView: View {
         let selectedTitle: String
         if let selected {
             selectedTitle = selected.match(in: tracks).map(Self.trackName)
-                ?? (finished ? L10n.text("Track unavailable in some videos") : L10n.text("Saved track"))
+                ?? (finished ? L10n.text("Track unavailable in some videos") :
+                        (selected.title.isEmpty ? selected.language.map(Self.languageName) ?? L10n.text("Saved track") : selected.title))
         } else {
             selectedTitle = legacyLanguage.map { L10n.text("\(Self.languageName($0)) · by language") } ?? defaultTitle
         }
@@ -184,11 +192,13 @@ struct FolderPlaybackSettingsView: View {
     @ViewBuilder private func scanStatus(finished: Bool, options: FolderTrackOptions?) -> some View {
         if !finished {
             HStack(spacing: 7) {
-                ProgressView().controlSize(.mini)
+                ProgressView(value: Double(scan.processed), total: Double(max(1, scanInput.count))).controlSize(.mini)
                 Text(L10n.text("Checking tracks in all videos…"))
+                Text("\(scan.processed)/\(scanInput.count)").monospacedDigit()
             }.font(.caption).foregroundStyle(.secondary)
         } else if options == nil {
-            Text(L10n.text("Could not read tracks from all videos.")).font(.caption).foregroundStyle(.secondary)
+            Text(scan.result?.error ?? L10n.text("Could not read tracks from all videos.")).font(.caption).foregroundStyle(.secondary)
+            Button(L10n.text("Retry")) { scan.attempt &+= 1 }
         } else if options?.audio.isEmpty == true, options?.subtitles.isEmpty == true {
             Text(L10n.text("The videos in this folder have no tracks in common.")).font(.caption).foregroundStyle(.secondary)
         }

@@ -62,7 +62,7 @@ extension PlayerStore {
     }
 
     func updateManualFileMonitoring() {
-        guard !shuttingDown, !persistence.inUseByAnotherInstance else { return }
+        guard canEditLibrary else { return }
         let manualQueues = [Self.rootQueue] + folders.compactMap { $0.directoryURL == nil ? $0.id : nil }
         let entries = manualQueues.flatMap { (queues[$0] ?? []).map(ManualFileMonitor.Entry.init) }
         guard !entries.isEmpty else {
@@ -146,6 +146,17 @@ extension PlayerStore {
         }
         var didChange = false
         var invalidated = Set<UUID>()
+        func updateStamp(_ row: inout QueueItem, _ stamp: String) {
+            defer { row.modificationStamp = stamp }
+            guard let old = row.modificationStamp, old != stamp else { return }
+            row.info = nil
+            failedProbeIDs.remove(row.id)
+            if SeriesReconciliation.contentChanged(old, stamp) {
+                invalidated.insert(row.id)
+                row.subtitleIndex = nil
+                row.audioIndex = nil
+            }
+        }
         let retryGeneration = generation
         var retry: StartRequest?
         for (queue, updates) in accepted {
@@ -158,25 +169,31 @@ extension PlayerStore {
                 var row = item
                 switch change {
                 case .identified(let identity, let stamp):
-                    if let oldStamp = row.modificationStamp, !SeriesReconciliation.sameContent(oldStamp, stamp) {
-                        invalidated.insert(row.id)
-                        row.info = nil
-                        row.subtitleIndex = nil
-                        row.audioIndex = nil
-                    }
+                    if row.availability != .available { failedProbeIDs.remove(row.id) }
+                    row.availability = .available
+                    updateStamp(&row, stamp)
                     row.fileID = identity
-                    row.modificationStamp = stamp
-                case .moved(let destination, let bookmark, let identity):
+                case .moved(let destination, let bookmark, let identity, let stamp):
                     moved.insert(row.id)
                     if let hosted, hosted.id == row.id {
                         if hosted.prepared.url == row.url { hosted.prepared.url = destination }
                         if hosted.source.media.url == row.url { hosted.source.media.url = destination }
                     }
                     if loadingRequest?.id == row.id { retry = loadingRequest }
+                    row.availability = .available
+                    updateStamp(&row, stamp)
                     row.url = destination
                     row.bookmark = bookmark
                     row.fileID = identity
+                case .offline:
+                    guard row.availability != .offline else { return row }
+                    row.availability = .offline
+                    row.info = nil
                 case .missing:
+                    guard row.availability != .missing else { return row }
+                    row.availability = .missing
+                    row.info = nil
+                    modified = true
                     missing.insert(row.id)
                     // Keep a never-watched manual entry available for the existing Find File action.
                     guard row.watched || row.position > 0 || resumeItems[queue] == row.id ||
@@ -211,6 +228,7 @@ extension PlayerStore {
                 forgetEpisodeHistory(removed, in: queue)
             }
             queues[queue] = rows
+            trackRevisions[queue, default: 0] &+= 1
             for id in removed { forgetLocation(of: id) }
             for id in replacements.values where coalesced.aliases[id] == nil { folderForItem[id] = queue }
             if let selected = savedSelections[queue], removed.contains(selected),
