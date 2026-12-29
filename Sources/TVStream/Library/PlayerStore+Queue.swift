@@ -3,11 +3,17 @@ import SwiftUI
 extension PlayerStore {
     private static let noVideoInImport = L10n.text("The selection contains no supported video files.")
     private static let discImageInImport = L10n.text("Open the ISO image in Finder and select a video file inside.")
+    private static let unavailableLink = L10n.text("The folder is unavailable. Check its path and permissions.")
     private static let chooseVideoForRelink = L10n.text("Select a video file.")
     private static let duplicateRelink = L10n.text("This file is already in the selected folder.")
 
+    private func clearImportError() {
+        if message == Self.noVideoInImport || message == Self.discImageInImport { message = "" }
+    }
+
     private func clearVideoSelectionError() {
-        if [Self.noVideoInImport, Self.discImageInImport, Self.chooseVideoForRelink, Self.duplicateRelink].contains(message) { message = "" }
+        clearImportError()
+        if message == Self.chooseVideoForRelink || message == Self.duplicateRelink { message = "" }
     }
 
     struct ItemIndex {
@@ -31,6 +37,11 @@ extension PlayerStore {
     }
 
     func forgetLocation(of id: UUID) {
+        if let folder = folderForItem[id], indexedRoots.contains(folder), let key = item(id)?.fileID {
+            linkedByIdentity[key]?.remove(id)
+            if linkedByIdentity[key]?.isEmpty == true { linkedByIdentity[key] = nil }
+        }
+        trackCache[id] = nil
         folderForItem.removeValue(forKey: id)
         lastKnownRow.removeValue(forKey: id)
     }
@@ -43,7 +54,10 @@ extension PlayerStore {
     func folderUnavailable(_ id: UUID) -> Bool { unavailableFolders.contains(id) }
 
     func selectFolder(_ id: UUID?) {
+        guard canEditLibrary else { return }
         guard id != selectedFolderID, id == nil || folders.contains(where: { $0.id == id }) else { return }
+        latestFinderOpen = nil
+        finderLookup?.cancel()
         selectedFolderID = id
         cancelMetadataRequests()
         queueDisplayRevision &+= 1
@@ -65,6 +79,7 @@ extension PlayerStore {
 
     @discardableResult
     func linkFolder(at url: URL, parentID: UUID? = nil) -> UUID? {
+        guard canEditLibrary else { return nil }
         guard url.isFileURL else { return nil }
         guard url.pathExtension.lowercased() != "movpkg" else {
             message = L10n.text("Select a folder containing video files. HLS packages are unsupported.")
@@ -72,9 +87,15 @@ extension PlayerStore {
         }
         let access = FileAccess(url)
         defer { withExtendedLifetime(access) {} }
-        guard (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else {
-            message = L10n.text("The folder is unavailable. Check its path and permissions.")
+        guard (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
+              FileManager.default.isReadableFile(atPath: url.path) else {
+            failedLinkURL = url
+            message = Self.unavailableLink
             return nil
+        }
+        if failedLinkURL == url {
+            failedLinkURL = nil
+            if message == Self.unavailableLink { message = "" }
         }
         let directoryPath = url.resolvingSymlinksInPath().standardizedFileURL.path
         if let existing = folders.first(where: {
@@ -88,6 +109,7 @@ extension PlayerStore {
     }
 
     private func insertFolder(name: String, url: URL?, parentID: UUID?) -> UUID? {
+        guard canEditLibrary else { return nil }
         let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !title.isEmpty, parentID == nil || folders.contains(where: { $0.id == parentID }) else { return nil }
         let previousQueue = displayedQueue
@@ -100,6 +122,7 @@ extension PlayerStore {
     }
 
     func renameFolder(_ id: UUID, to name: String) {
+        guard canEditLibrary else { return }
         let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !title.isEmpty, let i = folders.firstIndex(where: { $0.id == id }) else { return }
         guard folders[i].name != title else { return }
@@ -108,6 +131,7 @@ extension PlayerStore {
     }
 
     func deleteFolder(_ id: UUID) {
+        guard canEditLibrary else { return }
         guard let folder = folders.first(where: { $0.id == id }) else { return }
         var removed: Set<UUID> = [id]
         var pending = [id]
@@ -125,7 +149,11 @@ extension PlayerStore {
         for key in removed {
             forgetEpisodeHistory(Set((queues[key] ?? []).map(\.id)), in: key)
             monitors.removeValue(forKey: key)?.stop()
+            if partialListings[key] != nil { partialListings[key] = nil }
+            for row in queues[key] ?? [] { forgetLocation(of: row.id) }
             queues.removeValue(forKey: key)
+            indexedRoots.remove(key)
+            trackRevisions[key] = nil
             savedSelections.removeValue(forKey: key)
             resumeItems.removeValue(forKey: key)
             completedSeries.removeValue(forKey: key)
@@ -134,13 +162,17 @@ extension PlayerStore {
         }
         collapsedFolderIDs.subtract(removed)
         unavailableFolders.subtract(removed)
-        for id in rows { forgetLocation(of: id) }
         folders.removeAll { removed.contains($0.id) }
+        for i in folders.indices {
+            if let source = folders[i].initialHistorySource, removed.contains(source) { folders[i].initialHistorySource = nil }
+        }
+        persistence.forgetFolders(removed)
         updateManualFileMonitoring()
         scheduleSave()
     }
 
     func moveItem(_ id: UUID, toFolder destination: UUID?) {
+        guard canEditLibrary else { return }
         guard let i = index(id), folders.first(where: { $0.id == i.queue })?.directoryURL == nil else { return }
         if let destination {
             guard let folder = folders.first(where: { $0.id == destination }), folder.directoryURL == nil else { return }
@@ -164,6 +196,8 @@ extension PlayerStore {
         }
         queues[i.queue]?.remove(at: i.row)
         queues[key, default: []].append(asset)
+        trackRevisions[key, default: 0] &+= 1
+        trackRevisions[i.queue, default: 0] &+= 1
         folderForItem[id] = key
         if completedSeries[i.queue]?.itemID == id { completedSeries[i.queue]?.itemID = nil }
         offerNextAfterCompletion(in: key, added: [id])
@@ -176,45 +210,121 @@ extension PlayerStore {
         scheduleSave()
     }
 
-    func openFilesFromFinder(_ urls: [URL]) {
-        guard let first = urls.first, !shuttingDown else { return }
+    func resumeFinderOpen() {
+        guard let pending = pendingFinderOpen else { return }
+        pendingFinderOpen = nil
+        openFilesFromFinder(pending.files, directories: pending.directories)
+    }
+
+    func openFilesFromFinder(_ urls: [URL], directories: [URL] = []) {
+        guard !shuttingDown, !urls.isEmpty || !directories.isEmpty else { return }
+        if restoring || persistence.recoveryPending {
+            pendingFinderOpen = (urls, directories)
+            return
+        }
+        guard canEditLibrary else { return }
+        finderLookup?.cancel()
+        latestFinderOpen = nil
+        latestImportID = nil
+        guard let first = urls.first else {
+            for directory in directories { linkFolder(at: directory) }
+            return
+        }
         let request = UUID()
         let destination = selectedFolder?.directoryURL == nil ? displayedQueue : Self.rootQueue
-        let paths = Set(urls.map { $0.standardizedFileURL.path })
-        var matches: [String: (queue: UUID, id: UUID)] = [:]
-        let others = ([Self.rootQueue] + folders.map(\.id)).filter { $0 != displayedQueue }
-        // Existing copies in different queues have independent histories. Prefer
-        // the one the user is browsing, then use stable library order.
-        search: for queue in [displayedQueue] + others {
-            for item in queues[queue] ?? [] {
-                let path = item.url.standardizedFileURL.path
-                if paths.contains(path), matches[path] == nil {
-                    matches[path] = (queue, item.id)
-                    if matches.count == paths.count { break search }
+        let singlePath = urls.count == 1 ? first.standardizedFileURL.path : nil
+        let order = [displayedQueue] + ([Self.rootQueue] + folders.map(\.id)).filter { $0 != displayedQueue }
+        latestFinderOpen = request
+
+        func apply(_ index: FinderIndex, missing: [URL]) {
+            let firstMatch = index.matches[first.standardizedFileURL.path]
+            finderLookup = nil
+            if let firstMatch {
+                selectFolder(firstMatch.queue == Self.rootQueue ? nil : firstMatch.queue)
+                remember(firstMatch.id, in: firstMatch.queue)
+            } else {
+                selectFolder(destination == Self.rootQueue ? nil : destination)
+            }
+            latestFinderOpen = firstMatch == nil ? request : nil
+            if missing.isEmpty {
+                importReport = nil
+                clearImportError()
+            } else {
+                add(missing, in: destination, selectForFinder: firstMatch == nil ? request : nil)
+            }
+            // Linking selects the folder and supersedes pending lookups. Do it
+            // only after the same event has started importing into its original queue.
+            for directory in directories { linkFolder(at: directory) }
+        }
+
+        if folderForItem.count <= 256 && urls.count <= 256 {
+            let index = FinderIndex(revision: queueRevision, order: order, queues: queues)
+            apply(index, missing: index.missing(urls))
+        } else {
+            finderLookup = Task {
+                while !Task.isCancelled, latestFinderOpen == request {
+                    let revision = queueRevision
+                    let cached = finderIndex.flatMap { index in
+                        index.revision == revision && index.order == order &&
+                            (index.complete || singlePath.flatMap { index.matches[$0] } != nil) ? index : nil
+                    }
+                    if let cached, urls.count <= 256 {
+                        apply(cached, missing: cached.missing(urls))
+                        return
+                    }
+                    let (index, missing) = await Task.detached { [queues] in
+                        let index = cached ?? FinderIndex(revision: revision, order: order, queues: queues, stoppingAt: singlePath)
+                        return (index, index.missing(urls))
+                    }.value
+                    guard !Task.isCancelled, latestFinderOpen == request, !shuttingDown else { return }
+                    if revision != queueRevision { continue }
+                    finderIndex = index
+                    apply(index, missing: missing)
+                    return
                 }
             }
         }
-        let firstMatch = matches[first.standardizedFileURL.path]
-        latestFinderOpen = firstMatch == nil ? request : nil
-        if let firstMatch {
-            selectFolder(firstMatch.queue == Self.rootQueue ? nil : firstMatch.queue)
-            remember(firstMatch.id, in: firstMatch.queue)
-        } else {
-            selectFolder(destination == Self.rootQueue ? nil : destination)
+    }
+
+    // Keep at most one normalized snapshot. First match wins in visible-first
+    // order, so a folder switch or any queue mutation invalidates that result.
+    struct FinderIndex {
+        let revision: Int
+        let order: [UUID]
+        private(set) var matches: [String: (queue: UUID, id: UUID)] = [:]
+        private(set) var complete = false
+
+        func missing(_ urls: [URL]) -> [URL] {
+            urls.filter { matches[$0.standardizedFileURL.path] == nil }
         }
-        let missing = urls.filter { matches[$0.standardizedFileURL.path] == nil }
-        add(missing, in: destination, selectForFinder: firstMatch == nil ? request : nil)
+
+        init(revision: Int, order: [UUID], queues: [UUID: [QueueItem]], stoppingAt target: String? = nil) {
+            self.revision = revision
+            self.order = order
+            for queue in order {
+                for item in queues[queue] ?? [] {
+                    let path = item.url.standardizedFileURL.path
+                    if matches[path] == nil { matches[path] = (queue, item.id) }
+                    // A first-row hit should never have to index the rest of the library.
+                    if path == target { return }
+                }
+            }
+            complete = true
+        }
     }
 
     func add(_ urls: [URL], before insertionID: UUID? = nil, in destinationFolder: UUID? = nil,
              selectForFinder request: UUID? = nil) {
         let queue = destinationFolder ?? displayedQueue
-        guard !shuttingDown, !urls.isEmpty, queue == Self.rootQueue ||
+        guard canEditLibrary, !urls.isEmpty, queue == Self.rootQueue ||
                 folders.contains(where: { $0.id == queue && $0.directoryURL == nil }) else { return }
         let importID = UUID()
+        // Linking a directory in this Finder event supersedes selection, but
+        // only a newer import or open should supersede the file report.
+        if request == nil || request == latestFinderOpen { latestImportID = importID }
         let previousSelection = selection
         let work = Task { [weak self] in
-            let newItems = await QueueImporter.load(urls)
+            let result = await QueueImporter.load(urls)
             guard let self else { return }
             defer {
                 imports.removeValue(forKey: importID)
@@ -222,18 +332,36 @@ extension PlayerStore {
             }
             guard !Task.isCancelled, !shuttingDown,
                   queue == Self.rootQueue || folders.contains(where: { $0.id == queue }) else { return }
+            var revision: Int
+            var prepared: (rows: [QueueItem], report: QueueImporter.Report)
+            repeat {
+                revision = queueRevision
+                prepared = await Task.detached { [rows = queues[queue] ?? []] in
+                    result.excluding(rows)
+                }.value
+                guard !Task.isCancelled, !shuttingDown else { return }
+            } while revision != queueRevision
+            let (fresh, report) = prepared
             let currentRequest = request == nil || request == latestFinderOpen
+            let ownsReport = latestImportID == importID
             let visibleRequest = currentRequest && queue == displayedQueue
-            guard let first = newItems.first else {
-                if visibleRequest {
+            defer {
+                if ownsReport {
+                    importReport = report.hasIssues ? report : nil
+                    latestImportID = nil
+                }
+            }
+            guard let first = result.rows.first else {
+                if visibleRequest && ownsReport {
                     message = urls.count == 1 && urls[0].pathExtension.lowercased() == "iso" ? Self.discImageInImport : Self.noVideoInImport
                     if request != nil, selection == nil, let available = items.first { remember(available.id, in: queue) }
                 }
                 return
             }
-            var paths = Set((queues[queue] ?? []).map { $0.url.standardizedFileURL.path })
-            let fresh = newItems.filter { paths.insert($0.url.standardizedFileURL.path).inserted }
-            if visibleRequest { clearVideoSelectionError() }
+            if ownsReport {
+                if visibleRequest { clearVideoSelectionError() }
+                else { clearImportError() }
+            }
             let shouldSelect = request != nil && visibleRequest && selection == previousSelection
             // An overlapping import may already have inserted the first file Finder asked to reveal.
             let firstID = shouldSelect && fresh.first?.id != first.id
@@ -246,6 +374,7 @@ extension PlayerStore {
                 ?? queues[queue, default: []].count
             queues[queue, default: []].insert(contentsOf: fresh, at: destination)
             for asset in fresh { folderForItem[asset.id] = queue }
+            trackRevisions[queue, default: 0] &+= 1
             updateManualFileMonitoring()
             if queue == displayedQueue { queueDisplayRevision &+= 1 }
             if shouldSelect, let firstID { remember(firstID, in: queue) }
@@ -280,11 +409,13 @@ extension PlayerStore {
     func requestMetadata(for id: UUID) {
         guard id == selection || visibleProbeIDs.contains(id) else { return }
         failedProbeIDs.remove(id)
+        if selectedProbeError?.id == id { selectedProbeError = nil }
+        if item(id)?.availability != .available { manualFileMonitor?.refresh(id) }
         updateMetadataRequests()
     }
 
     func updateMetadataRequests() {
-        guard !restoring, !shuttingDown else { return }
+        guard canEditLibrary else { return }
         if unavailableFolders.contains(displayedQueue) {
             if probes != nil { cancelProbeWorker() }
             return
@@ -297,7 +428,7 @@ extension PlayerStore {
         failedProbeIDs.formIntersection(candidates)
         candidates.removeAll { id in
             guard !failedProbeIDs.contains(id), folderForItem[id] == displayedQueue, let row = item(id) else { return true }
-            return row.info != nil || (id != selection && (phase.defersListDurations || row.listDuration != nil))
+            return row.availability != .available || row.info != nil || (id != selection && (phase.defersListDurations || row.listDuration != nil))
         }
         if let activeProbe, !candidates.contains(activeProbe) || activeProbeReadsDetails != (activeProbe == selection)
             || (selection == candidates.first && activeProbe != selection) {
@@ -317,24 +448,30 @@ extension PlayerStore {
                     continue
                 }
                 let access = FileAccess(asset.url)
-                let result: QueueMetadata?
-                if readsDetails {
-                    result = (try? await MediaTools.probe(asset.url)).map(QueueMetadata.details)
-                } else {
-                    result = (try? await MediaTools.listDuration(asset.url)).map(QueueMetadata.duration)
-                }
+                let result: QueueMetadata
+                do {
+                    if readsDetails { result = .details(try await MediaTools.probe(asset.url)) }
+                    else { result = .duration(try await MediaTools.listDuration(asset.url)) }
+                } catch { result = .failed(error) }
                 withExtendedLifetime(access) {}
                 guard !Task.isCancelled, generation == probeGeneration else { return }
                 activeProbe = nil
                 guard let i = index(id), i.queue == displayedQueue else { continue }
-                if self[i].url != asset.url || self[i].modificationStamp != asset.modificationStamp {
+                if self[i].availability != .available || self[i].url != asset.url || self[i].modificationStamp != asset.modificationStamp {
                     updateMetadataRequests()
                 } else {
                     guard self[i].info == nil else { continue }
                     switch result {
-                    case .details(let info): self[i].info = info
+                    case .details(let info):
+                        selectedProbeError = nil
+                        self[i].info = info
                     case .duration(let seconds): self[i].listDuration = seconds
-                    case nil:
+                    case .failed(let error):
+                        if readsDetails && selection == id {
+                            let reason = (error as? LocalizedError)?.errorDescription ?? L10n.text("Couldn’t read this video. Check the file and its permissions.")
+                            RuntimeLog.shared.record("media.inspect", code: (error as NSError).code)
+                            selectedProbeError = (id, reason)
+                        }
                         failedProbeIDs.insert(id)
                         continue
                     }
@@ -348,6 +485,7 @@ extension PlayerStore {
     private enum QueueMetadata {
         case details(MediaInfo)
         case duration(Double)
+        case failed(Error)
     }
 
     private func cancelProbeWorker() {
@@ -367,6 +505,7 @@ extension PlayerStore {
     }
 
     func relink(_ id: UUID, to url: URL, in destination: UUID? = nil) {
+        guard canEditLibrary else { return }
         let queue = destination ?? displayedQueue
         guard let i = index(id), url.isFileURL, i.queue == queue,
               folders.first(where: { $0.id == queue })?.directoryURL == nil else { return }
@@ -383,6 +522,9 @@ extension PlayerStore {
         let identity = ManualFileMonitor.identity(at: url)
         if let identity, row.fileID == identity, row.url.resolvingSymlinksInPath().standardizedFileURL ==
             url.resolvingSymlinksInPath().standardizedFileURL {
+            row.availability = .available
+            self[i] = row
+            requestMetadata(for: id)
             if let bookmark = FileAccess.makeBookmark(url) {
                 row.bookmark = bookmark
                 self[i] = row
@@ -392,6 +534,8 @@ extension PlayerStore {
             return
         }
         cancelPlaybackForChangedItems([id])
+        trackRevisions[queue, default: 0] &+= 1
+        row.availability = .available
         row.url = url
         row.bookmark = FileAccess.makeBookmark(url)
         row.needsBookmarkResolution = false
@@ -411,6 +555,7 @@ extension PlayerStore {
     }
 
     func remove(_ ids: Set<UUID>) {
+        guard canEditLibrary else { return }
         guard selectedFolder?.directoryURL == nil else { return }
         let removed = ids.filter { folderForItem[$0] == displayedQueue }
         guard !removed.isEmpty else { return }
@@ -422,6 +567,7 @@ extension PlayerStore {
         replaceRemovedResume(in: displayedQueue, previous: items, removed: removed)
         forgetEpisodeHistory(removed, in: displayedQueue)
         cancelPlaybackForChangedItems(removed)
+        trackRevisions[displayedQueue, default: 0] &+= 1
         queues[displayedQueue]?.removeAll { removed.contains($0.id) }
         for id in removed { forgetLocation(of: id) }
         updateManualFileMonitoring()
@@ -436,12 +582,13 @@ extension PlayerStore {
         // File events can arrive after Play has already published the updated bytes.
         // Retire only an obsolete session and preserve the user's latest request.
         if let film = hosted, ids.contains(film.id), let row = item(film.id) {
-            let revision = try? MediaTools.fileRevision(row.url)
-            if revision == nil || revision != film.source.sourceRevision {
+            Task {
+                let revision = try? await Self.readRevision(row.url)
+                guard !shuttingDown, hosted === film, item(row.id)?.url == row.url,
+                      revision == nil || revision != film.source.sourceRevision else { return }
                 let request = loadingRequest ?? pendingStart ?? waitingStart
                 endSession(clearID: true)
                 if let request { begin(request) }
-                return
             }
         }
         if let request = loadingRequest, ids.contains(request.id), hosted?.id != request.id {
@@ -456,13 +603,17 @@ extension PlayerStore {
         if let error = subtitleSelectionError, ids.contains(error.episode) { subtitleSelectionError = nil }
         if let waitingStart, ids.contains(waitingStart.id) { self.waitingStart = nil }
         if let currentID, ids.contains(currentID) {
+            let pending = loadingRequest ?? pendingStart
             endSession(clearID: true)
+            message = ""
+            if let pending, !ids.contains(pending.id), pending.nextEpisode == nil { begin(pending) }
         } else if let requestedID = loadingRequest?.id ?? pendingStart?.id, ids.contains(requestedID) {
             cancelPendingPlayback()
         }
     }
 
     func move(from source: IndexSet, to offset: Int) {
+        guard canEditLibrary else { return }
         guard selectedFolder?.directoryURL == nil, source.allSatisfy(items.indices.contains), (0...items.count).contains(offset) else { return }
         queues[displayedQueue]?.move(fromOffsets: source, toOffset: offset)
         queueDisplayRevision &+= 1

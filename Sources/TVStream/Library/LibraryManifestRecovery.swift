@@ -5,6 +5,7 @@ extension LibraryState {
     static func recovering(_ data: Data, using backup: LibraryState?) -> LibraryState? {
         typealias Object = [String: Any]
         guard var root = (try? JSONSerialization.jsonObject(with: data)) as? Object,
+              (root["formatVersion"] as? Int ?? 1) <= 1,
               root["items"] is [Any] || root["folders"] is [Any] else { return nil }
         let decoder = JSONDecoder()
         func serialized(_ object: Any) throws -> Data { try JSONSerialization.data(withJSONObject: object) }
@@ -50,7 +51,7 @@ extension LibraryState {
         let hadItems = rawItems?.isEmpty == false
         let items = records("items", defaults: ["position": 0], as: SavedItem.self)
         let folders = records("folders", defaults: [:], as: SeriesFolder.self)
-        if hadItems && items.isEmpty && folders.isEmpty { return nil }
+        if hadItems && items.isEmpty { return nil }
         root["items"] = items
         root["folders"] = folders
 

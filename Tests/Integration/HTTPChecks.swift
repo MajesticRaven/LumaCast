@@ -220,7 +220,8 @@ private enum HTTPChecks {
     }
 
     static func checkLive(file: URL, expected: Data) async throws {
-        let server = FileServer()
+        let clock = OSAllocatedUnfairLock(initialState: DispatchTime(uptimeNanoseconds: 1_000_000_000))
+        let server = FileServer(transferClock: { clock.withLock { $0 } })
         defer { server.stop() }
         let configuration = URLSessionConfiguration.ephemeral
         configuration.urlCache = nil
@@ -253,6 +254,13 @@ private enum HTTPChecks {
         try expect(!server.hasRecentMediaTransfer(at: original, within: 60), "HEAD alone must not mark active media delivery")
         try checkRangeRetries(on: original, expected: expected)
         try expect(server.hasRecentMediaTransfer(at: original, within: 60), "Body data has been sent for this publication")
+        let sent = clock.withLock { $0 }
+        for offset in [-125, 0, 125] {
+            clock.withLock { $0 = sent + .nanoseconds(20_000_000_000 + offset) }
+            try expect(clock.withLock { $0.uptimeNanoseconds - sent.uptimeNanoseconds } == UInt64(20_000_000_000 + offset), "Test clock precision")
+            try expect(server.hasRecentMediaTransfer(at: original, within: 20) == (offset <= 0),
+                       "Completed body freshness at 20s plus \(offset)ns")
+        }
         let full = try await request(original)
         try expect(full.1.statusCode == 200 && full.0 == expected, "Full HTTP GET compared with original")
         let range = try await request(original, "GET", "bytes=40-549")

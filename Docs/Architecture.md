@@ -2,6 +2,18 @@
 
 LumaCast serves the selected video file from the Mac and sends its URL to the TV over UPnP/DLNA. The TV reads the data and decodes the video. During direct streaming, the Mac serves requests for the file. Changing the audio track, turning subtitles on or off, or preparing a format compatible with the TV may require a temporary copy.
 
+## Library and playback safeguards in build 35
+
+The application acquires the single-writer lock before forwarding Finder events. The owner reads the manifest, checkpoint and linked bookmarks in the background. The window shows loading progress while Finder requests wait. Large Finder lookups use immutable queue snapshots and reject obsolete results. A mixed Finder event starts file imports in the original queue before selecting linked directories. File monitors check size, modification time and the filesystem write generation. A rename, permission change or hard link preserves playback and track choices. On volumes without a write generation, a change to ctime alone triggers a metadata refresh. Such volumes cannot reliably identify a rewrite with restored timestamps, so the app retains the active stream and choices until a confirmed content change. Linked arrivals use a file identity index, reject ambiguous candidates and check the previous location before requesting a refresh.
+
+Both manifests are checked for a newer schema before repair or writes. The serial writer orders snapshots, checkpoint updates and backup cleanup. Explicit folder removal also purges its saved links, settings and dependent history from the backup. When every input row fails repair, the app holds both copies for a recovery decision. While previewing a backup, commands and settings that edit the library are disabled. Monitoring and deferred Finder events resume only after the recovery save succeeds. The quit delegate waits for the latest save acknowledgement before releasing the lock or stopping playback.
+
+Playback checks the receiver UDN and control endpoint before mutations, including fallback loads and delayed commands. Stream ownership still depends on the exact published URI. An unchanged playing clock and no completed HTTP body writes for 20 seconds trigger the restart option. Each external subtitle choice refreshes the grant and file revision. Prepared video reuse checks the source, sidecar and output revisions off the main actor. Folder track scans cache successful options by file revision, intersect normalized track identities and reject stale results.
+
+Media preparation estimates output bytes from the source, seek fraction or target bitrate plus overhead. It checks a 256 MiB reserve before launching and throughout encoding. An inactivity timer observes increasing frame counts, media time, output size and bytes read for stream verification. After 60 seconds without progress the user may wait another interval or cancel through the existing child lifetime pipe.
+
+Xcode writes source and media diagnostics to `Contents/Resources/LumaCastBuild.plist` before signing. The Release script checks the finished signature and launches both embedded tools through LumaMediaRunner. See the README for payload precedence and explicit cache refresh.
+
 ## Playback settings
 
 The library stores global playback preferences and separate settings for each folder. When loading data from an older version, the value of `autoNext` restores the choice to play the next episode immediately or stop. A subtitle track explicitly selected for an episode takes priority over the folder and application languages. When subtitles are enabled, LumaCast matches the language to the tracks in that file.

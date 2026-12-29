@@ -2,6 +2,12 @@ import Foundation
 import OSLog
 
 extension PlayerStore {
+    nonisolated static func readRevision(_ url: URL) async throws -> String {
+        var fresh = url
+        fresh.removeAllCachedResourceValues()
+        return try MediaTools.fileRevision(fresh)
+    }
+
     private func advertisedType(for media: PreparedMedia, on renderer: RendererDevice) -> String {
         let type = media.mimeType.lowercased()
         let alternatives: [String]
@@ -36,7 +42,11 @@ extension PlayerStore {
             let mime = advertisedType(for: prepared, on: target)
             let resourceDuration = prepared.duration > 0 ? prepared.duration : duration - (offset ?? 0)
             let url = try await server.publish(file: prepared.url, mimeType: mime, rendererHost: host, duration: resourceDuration > 0 ? resourceDuration : nil)
-            return HostedFilm(id: asset.id, device: target, prepared: prepared, mimeType: mime, server: server, url: url, access: access, duration: duration, source: source, offset: offset)
+            let bytes = await Task.detached {
+                (try? prepared.url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init)
+            }.value
+            try Task.checkCancellation()
+            return HostedFilm(id: asset.id, device: target, prepared: prepared, mimeType: mime, server: server, url: url, access: access, duration: duration, source: source, offset: offset, byteCount: bytes)
         } catch {
             // A reused full source owns its own file, including on a failed publication.
             if source == nil || offset != nil { prepared.cleanup() }
@@ -53,7 +63,8 @@ extension PlayerStore {
             }
         }
         let prepared: PreparedMedia
-        let revision = try MediaTools.fileRevision(asset.url)
+        let revision = try await Self.readRevision(asset.url)
+        try checked(ticket)
         let subtitleURL = subtitles.externalURL
         let subtitleAccess = subtitleURL.map(FileAccess.init)
         defer { withExtendedLifetime(subtitleAccess) {} }
@@ -64,8 +75,16 @@ extension PlayerStore {
         let needsPreparation = compatibility || remux || preferMP4 || stripsSubtitles || subtitleURL != nil
             || selectsSubtitles || selectsAudio || conversionIndex != nil
         if needsPreparation { recentPreparation.clear() }
+        // Encodes have their own progress, inactivity prompt and explicit cancellation.
+        let resumeDeadline = needsPreparation && skipDeadline != nil
+        if resumeDeadline { stopWatchingSkip() }
         canCancelPreparation = needsPreparation
-        defer { if alive(ticket) { canCancelPreparation = false } }
+        defer {
+            if alive(ticket) {
+                canCancelPreparation = false
+                if resumeDeadline { watchSkip(ticket: ticket) }
+            }
+        }
         func copyTracks() async throws -> PreparedMedia {
             do {
                 return try await MediaTools.prepare(asset.url, info: info, audioIndex: audioIndex, remux: remux || preferMP4, externalSubtitle: subtitleURL, includeSubtitles: asset.subtitlesEnabled, subtitleIndex: subtitles.index, convertAudioForSamsung: conversionIndex != nil, progress: report)
@@ -97,15 +116,21 @@ extension PlayerStore {
             }
         }
         guard alive(ticket) else { prepared.cleanup(); throw CancellationError() }
-        guard (try? MediaTools.fileRevision(asset.url)) == revision else {
+        if let subtitleURL, (try? await Self.readRevision(subtitleURL)) != asset.externalSubtitle?.revision {
+            prepared.cleanup()
+            throw PlaybackError(L10n.text("The subtitle file changed. Choose it again."))
+        }
+        guard (try? await Self.readRevision(asset.url)) == revision else {
             prepared.cleanup()
             throw PlaybackError(L10n.text("The file changed during preparation. Start playback again."))
         }
+        guard alive(ticket) else { prepared.cleanup(); throw CancellationError() }
         let film = try await publish(prepared, for: asset, to: target, access: access, duration: info.duration)
         film.source.sourceRevision = revision
         if prepared.url != asset.url {
-            film.source.preparedRevision = try? MediaTools.fileRevision(prepared.url)
+            film.source.preparedRevision = try? await Self.readRevision(prepared.url)
         }
+        try checked(ticket)
         film.source.selectedAudioIndex = audioIndex
         film.source.subtitles = subtitles
         film.source.subtitleAttachment = subtitleURL == nil ? nil : asset.externalSubtitle
@@ -151,7 +176,8 @@ extension PlayerStore {
             url = asset.url
             audio = audioIndex
             self.subtitles = subtitles
-            if let subtitleURL = subtitles.externalURL {
+            if var subtitleURL = subtitles.externalURL {
+                subtitleURL.removeAllCachedResourceValues()
                 let access = FileAccess(subtitleURL)
                 defer { withExtendedLifetime(access) {} }
                 guard let revision = try? MediaTools.fileRevision(subtitleURL) else { return nil }
@@ -173,7 +199,7 @@ extension PlayerStore {
 
     func deploy(_ request: StartRequest, target: RendererDevice, ticket: Int, formerState: RendererStatus, consent: Takeover? = nil,
                 keepActiveFilm: Bool = false) async throws {
-        guard var asset = item(request.id) else { return }
+        guard var asset = item(request.id) else { throw CancellationError() }
         if request.preserveLiveState, !request.explicitResume, formerState.transportIsIdle,
            let old = hosted, old.device.id == target.id, old.id == request.id {
             if wantsPlay, reportsEnd(formerState, of: old) { finish(old) }
@@ -190,6 +216,7 @@ extension PlayerStore {
         if let i = index(request.id) {
             if self[i].info?.duration != info.duration { queueMetadataRevision &+= 1 }
             self[i].info = info
+            if selectedProbeError?.id == request.id { selectedProbeError = nil }
         }
         let isS92C = target.model.uppercased().contains("S92C")
         let allowVideoFallback = !request.forceOriginal && target.isSamsungTV && info.supportsSamsungCompatibilityCopy
@@ -203,29 +230,51 @@ extension PlayerStore {
         let subtitles = selection.resolved(in: info.subtitleTracks)
         let conversionIndex = !request.forceOriginal && isS92C
             ? info.samsungAudioConversionIndex(audioIndex: asset.audioIndex) : nil
-        let settings = PreparationSettings(asset: asset, audioIndex: conversionIndex ?? asset.audioIndex,
-                                           subtitles: subtitles, request: request)
+        let settings = await Task.detached { [asset] in
+            PreparationSettings(asset: asset, audioIndex: conversionIndex ?? asset.audioIndex, subtitles: subtitles, request: request)
+        }.value
+        try checked(ticket)
+        if let subtitleURL = subtitles.externalURL {
+            guard let revision = settings?.subtitleRevision else {
+                throw PlaybackError(L10n.text("Couldn’t read the subtitle file."))
+            }
+            asset.externalSubtitle?.revision = revision
+            if let i = index(asset.id), self[i].externalSubtitle?.url == subtitleURL {
+                self[i].externalSubtitle?.revision = revision
+            }
+        }
         // A server-side seek replaces the HTTP resource but retains the complete
         // verified film. A fresh load can publish that file again from time zero.
-        let active = hosted.flatMap { film -> HostedFilm? in
-            guard !request.rejectedStartupRetry, film.id == asset.id, film.device == target,
+        var active: HostedFilm?
+        if let film = hosted {
+            if !request.rejectedStartupRetry, film.id == asset.id, film.device == target,
                   let settings, film.source.preparationSettings == settings,
                   !compatibility || film.isSamsungCompatibilityCopy,
-                  film.source.hasCurrentFiles(for: settings) else { return nil }
-            return film
+                  await film.source.hasCurrentFiles(for: settings) { active = film }
         }
-        if keepActiveFilm, let active, active.playbackConfirmed, !active.awaitingResumeSeek,
-           owns(formerState, active), !formerState.playbackError,
-           formerState.state == "PLAYING" || formerState.state == "PAUSED_PLAYBACK" {
+        try checked(ticket)
+        if keepActiveFilm, let active, active.playbackConfirmed || active.playAcknowledged,
+           !active.awaitingResumeSeek, owns(formerState, active), !formerState.playbackError, occupied(formerState) {
             // The requested episode is still on screen. The ordinary Play path
             // verifies ownership again and can resume a pause from the TV remote.
+            switch formerState.state {
+            case "PLAYING": phase = .playing
+            case "PAUSED_PLAYBACK": phase = .paused
+            default: phase = .buffering
+            }
+            message = ""
             setPlayback(true, resume: request)
             return
         }
+        var cached = active?.source
+        if cached == nil && !request.rejectedStartupRetry && consent == nil {
+            cached = await recentPreparation.take(for: settings, device: target, requiresCompatibility: compatibility)
+            try checked(ticket)
+        }
         var film: HostedFilm
         if let saved = consent?.takePrepared(), saved.settings == settings, saved.film.id == asset.id,
-           let revision = saved.film.source.sourceRevision, (try? MediaTools.fileRevision(asset.url)) == revision,
-           (try? MediaTools.fileRevision(saved.film.prepared.url)) == saved.outputRevision,
+           let revision = saved.film.source.sourceRevision, (try? await Self.readRevision(asset.url)) == revision,
+           (try? await Self.readRevision(saved.film.prepared.url)) == saved.outputRevision,
            let host = target.controlURL.host {
             film = saved.film
             let server = FileServer()
@@ -238,8 +287,7 @@ extension PlayerStore {
             }
         } else if request.fromBeginning, let active, active.offset == 0, active.prepared.url == active.source.media.url {
             film = active
-        } else if !request.rejectedStartupRetry,
-                  let cached = active?.source ?? recentPreparation.take(for: settings, device: target, requiresCompatibility: compatibility) {
+        } else if let cached {
             film = try await publish(cached.media, for: asset, to: target, access: access, duration: info.duration, source: cached)
             cached.prefersServerSeek = false
             cached.subtitles = subtitles
@@ -269,10 +317,11 @@ extension PlayerStore {
             var prepared: PreparedTakeover?
             if film !== hosted {
                 film.server.stop()
-                if let settings, let outputRevision = try? MediaTools.fileRevision(film.prepared.url) {
+                if let settings, let outputRevision = try? await Self.readRevision(film.prepared.url) {
                     prepared = PreparedTakeover(film: film, settings: settings, outputRevision: outputRevision)
                 }
             }
+            try checked(ticket)
             askForTakeover(request, on: target, uri: beforeLoad.uri, prepared: prepared)
             return
         }
@@ -306,11 +355,16 @@ extension PlayerStore {
             old.device.id == target.id && owns(beforeLoad, old) ? beforeLoad.uri : nil
         }
         var continuesLiveFilm = false
-        if occupied(beforeLoad) {
-            if let old = hosted, old.device.id == target.id, owns(beforeLoad, old) {
-                recordReceiverClock(beforeLoad, for: old)
-                continuesLiveFilm = old.id == request.id && !old.awaitingResumeSeek
-            }
+        let mustStop = occupied(beforeLoad)
+        if mustStop, let old = hosted, old.device.id == target.id, owns(beforeLoad, old) {
+            recordReceiverClock(beforeLoad, for: old)
+            continuesLiveFilm = old.id == request.id && !old.awaitingResumeSeek
+        }
+        try await verifyTarget(target, ticket: ticket)
+        // Once we stop the TV or replace the hosted film, recovery must verify
+        // which URI is actually playing instead of simply resuming the old poller.
+        stopWatchingSkip()
+        if mustStop {
             try await UPnP.stop(target)
             try checked(ticket)
         }
@@ -333,11 +387,14 @@ extension PlayerStore {
             recentPreparation.remember(old)
         }
         film.pendingResumePosition = resume
+        film.playAcknowledged = false
         film.playbackConfirmed = false
         film.nextEpisode = request.nextEpisode
         film.allowsAlternateContainer = !request.forceOriginal && !request.remux && !film.isSamsungCompatibilityCopy && film.prepared.allowsContainerRetry
         hosted = film
         do {
+            // Stop was the only suspension since the last identity check.
+            if mustStop { try await verifyTarget(target, ticket: ticket) }
             try await UPnP.load(target, url: film.url, title: asset.title, mime: film.mimeType, duration: film.windowDuration, byteCount: film.byteCount, timeSeek: film.server.supportsTimeSeek)
         } catch {
             try checked(ticket)
@@ -372,10 +429,12 @@ extension PlayerStore {
             film.allowsAlternateContainer = false
             film.nextEpisode = request.nextEpisode
             hosted = film
+            try await verifyTarget(target, ticket: ticket)
             try await UPnP.load(target, url: film.url, title: asset.title, mime: film.mimeType, duration: film.windowDuration, byteCount: film.byteCount, timeSeek: film.server.supportsTimeSeek)
         }
         try checked(ticket)
         guard canContinueNextEpisode(request.nextEpisode) else { return }
+        film.pendingSubtitleConfirmation = request.changingSubtitles && subtitles.externalURL != nil
         film.didReplaceResource(at: previousURI)
         delivery = film.deliveryDescription
         preparationProgress = nil
@@ -383,7 +442,7 @@ extension PlayerStore {
             self[i].wantsRemux = request.remux
         }
         Self.log.info("published codec=\(info.videoCodec, privacy: .public) MIME=\(film.mimeType, privacy: .public) remux=\(film.prepared.isRemuxed, privacy: .public)")
-        if playOnStart { film.startupTime = ProcessInfo.processInfo.systemUptime }
+        if playOnStart { film.startupTime = playbackUptime() }
         // An acknowledged Load/Play can still fail or keep the old playhead.
         // Commit the restart (including a rewind clamped to zero) after checking the TV.
         try await startLoaded(film, resume: resume, playing: playOnStart, ticket: ticket,
@@ -454,6 +513,7 @@ extension PlayerStore {
         for attempt in 0..<3 {
             guard canContinueNextEpisode(film.nextEpisode) else { throw CancellationError() }
             do {
+                try await verifyTarget(film.device, ticket: ticket)
                 try await UPnP.play(film.device)
                 try checked(ticket)
                 return
@@ -470,6 +530,7 @@ extension PlayerStore {
     private func pauseLoaded(_ film: HostedFilm, ticket: Int) async throws {
         let state = try await startupStatus(film, ticket: ticket)
         if state.state != "PAUSED_PLAYBACK" {
+            try await verifyTarget(film.device, ticket: ticket)
             try await UPnP.pause(film.device)
             try checked(ticket)
         }
@@ -494,6 +555,7 @@ extension PlayerStore {
         }
         if relative >= 0 && !film.source.prefersServerSeek {
             do {
+                try await verifyTarget(film.device, ticket: ticket)
                 let position = try await UPnP.seek(film.device, seconds: relative, expectedURI: film.url)
                 try checked(ticket)
                 record(film.absolute(position))
@@ -551,10 +613,13 @@ extension PlayerStore {
         // After Stop the old URI can no longer be resumed in place.
         canCancelPreparation = false
         preparingResumeSeek = false
+        try await verifyTarget(old.device, ticket: ticket)
         try await UPnP.stop(old.device)
         try checked(ticket)
+        next.pendingSubtitleConfirmation = old.pendingSubtitleConfirmation
         next.allowsAlternateContainer = false
         hosted = next
+        try await verifyTarget(next.device, ticket: ticket)
         try await UPnP.load(next.device, url: next.url, title: asset.title, mime: next.mimeType,
                             duration: next.windowDuration, byteCount: next.byteCount, timeSeek: next.server.supportsTimeSeek)
         try checked(ticket)
@@ -590,8 +655,13 @@ extension PlayerStore {
                 active.pendingResumePosition = resume
                 active.awaitingResumeSeek = true
                 if let live = try? await UPnP.status(active.device), owns(live, active) {
-                    do { try await UPnP.pause(active.device) }
-                    catch { try? await UPnP.stop(active.device) }
+                    do {
+                        try await verifyTarget(active.device, ticket: ticket)
+                        try await UPnP.pause(active.device)
+                    } catch {
+                        try await verifyTarget(active.device, ticket: ticket)
+                        try? await UPnP.stop(active.device)
+                    }
                 }
                 try checked(ticket)
                 // Preserve the bookmark even if a renderer briefly started its file at zero.
@@ -599,11 +669,12 @@ extension PlayerStore {
                 canRestartFromBeginning = true
                 wantsPlay = false
                 phase = .failed
-                message = Self.failureMessage(error, fallback: L10n.text("Couldn’t resume from your saved position."))
+                message = Self.failureMessage(error, fallback: L10n.text("Couldn’t resume from your saved position."), event: "playback.resume")
                 return
             }
         }
         try checked(ticket)
+        result.film.playAcknowledged = true
         if needsSeek {
             confirmPlayback(of: result.film)
         } else {
@@ -614,6 +685,9 @@ extension PlayerStore {
         phase = result.playing ? .playing : .paused
         wantsPlay = result.playing
         message = result.film.prepared.subtitleNotice ?? ""
+        // A bookmark seek may already have confirmed playback. Consume the
+        // subtitle notice only after the load has finished updating its status.
+        confirmSubtitleUpdate(result.film)
         startPolling(result.film, ticket: ticket)
     }
 }

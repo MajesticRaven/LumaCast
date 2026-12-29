@@ -40,8 +40,9 @@ struct PreparedMedia {
 struct ContainerCopyUnavailable: Error {}
 enum MediaTools {
     static func fileRevision(_ url: URL) throws -> String {
-        let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize
-        return url.path + "-" + String(size ?? 0)
+        var attributes = stat()
+        guard stat(url.path, &attributes) == 0 else { throw POSIXError(.ENOENT) }
+        return "\(url.path):\(attributes.st_ino):\(attributes.st_size):\(attributes.st_mtimespec):\(attributes.st_ctimespec)"
     }
     @MainActor static var invalidSubtitleChoice: URL?
     @MainActor static var delayedSubtitleChoice: URL?
@@ -62,6 +63,7 @@ enum MediaTools {
     @MainActor static var subtitleRequests: [SubtitleRequest] = []
     @MainActor static var sourceHasSubtitles = false
     @MainActor static var videoCodecByFilename: [String: String] = [:]
+    @MainActor static var preparationFailure: Error?
     @MainActor static var remuxFailure: Error?
     @MainActor static var subtitleTracksByFile: [String: [MediaTrack]] = [:]
     @MainActor static var delaySubtitlePreparation = false
@@ -111,7 +113,11 @@ enum MediaTools {
                                         audioTracks: audioByFilename[url.lastPathComponent] ?? [],
                                         subtitleTracks: subtitleTracksByFile[url.lastPathComponent] ?? (sourceHasSubtitles ? [subtitleTrack] : [])) }
     }
-    static func readTrackLists(_ url: URL) async throws -> (audio: [MediaTrack], subtitles: [MediaTrack]) {
+    @MainActor static var trackReads = 0
+    @MainActor static var failedTrackFile: URL?
+    @MainActor static func readTrackLists(_ url: URL) async throws -> (audio: [MediaTrack], subtitles: [MediaTrack]) {
+        trackReads += 1
+        if failedTrackFile == url { throw CheckError.failure("unreadable tracks") }
         let info = try await probe(url)
         return (info.audioTracks, info.subtitleTracks)
     }
@@ -134,6 +140,7 @@ enum MediaTools {
             lastConvertedAudioIndex = convertAudioForSamsung ? audioIndex : nil
         }
         var output = try await outputInfo(info, method: "prepare", included: includeSubtitles, external: externalSubtitle, index: subtitleIndex)
+        if let error = await preparationFailure { throw error }
         if remux, let error = await remuxFailure { throw error }
         if remux { output.container = info.container == "MP4" ? "MKV" : "MP4" }
         let copy = remux || convertAudioForSamsung || (audioIndex != nil && info.audioTracks.count > 1) ||
@@ -188,6 +195,7 @@ final class FileServer {
     func stop() { publishedURL = nil }
     func revoke() { publishedURL = nil }
 }
+#if !AUDIT
 @main @MainActor struct SessionChecks {
     static func expect(_ condition: @autoclosure () -> Bool, _ text: String) throws {
         guard condition() else { throw CheckError.failure(text) }
@@ -1317,12 +1325,20 @@ final class FileServer {
 
     private static func run() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("lumacast-session-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let part = CommandLine.arguments.dropFirst().last
+        let videos = root.appendingPathComponent("films")
+        try FileManager.default.createDirectory(at: videos, withIntermediateDirectories: true)
+        if part != "2" { try checkQueueUpdates(in: root) }
+        for name in ["S1E10.mp4","S1E2.mp4","S1E1.mp4"] { try Data([0]).write(to: videos.appendingPathComponent(name)) }
+        if part != "2" { try await firstPart(in: root) }
+        if part != "1" { try await secondPart(in: root) }
+    }
+
+    private static func firstPart(in root: URL) async throws {
         let videos = root.appendingPathComponent("films")
         let state = root.appendingPathComponent("queue.json")
-        try FileManager.default.createDirectory(at: videos, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: root) }
-        try checkQueueUpdates(in: root)
-        for name in ["S1E10.mp4","S1E2.mp4","S1E1.mp4"] { try Data([0]).write(to: videos.appendingPathComponent(name)) }
         let store = PlayerStore(libraryURL: state)
         store.add([videos]); try await until("folder import") { store.items.count == 3 }
         try expect(store.items.map(\.title) == ["S1E1","S1E2","S1E10"], "natural episode order")
@@ -1473,6 +1489,10 @@ final class FileServer {
         try await checkPreparedReplay(in: root)
         try await checkVisibleRowsAndDeletion(in: root)
         try await checkAddressedReceiverRestore(in: root)
+        print("PASS queue, occupied receiver, play/pause/seek, paused recovery, EOF, recovery timeout and persistence")
+    }
+
+    private static func secondPart(in root: URL) async throws {
         try checkDamagedHierarchy(in: root)
         try await checkFolderResume(in: root)
         try await checkExplicitRemoval(in: root)
@@ -1498,6 +1518,7 @@ final class FileServer {
         try await checkRemoteRewindConfirmation(in: root)
         try await checkTransientRendererErrors(in: root)
         try await checkShortRewind(in: root)
-        print("PASS queue, occupied receiver, play/pause/seek, paused recovery, EOF, recovery timeout and persistence")
+        print("PASS session history, tracks, playback transitions and receiver clock")
     }
 }
+#endif

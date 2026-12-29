@@ -1,20 +1,53 @@
 # Build and distribution output
 /Prebuilt/
 /dist/
-/build/
+build/
 *.app
 *.app.zip
 *.dmg
 *.pkg
 *.xcarchive/
+*.xcarchive.zip
 *.xcresult/
+*.xcresult.zip
 *.dSYM/
 *.dSYM.zip
+
+# Runtime logs, crash reports and Xcode build logs
+Logs/
+logs/
+*.log
+*.log.*
+*.xcactivitylog
+*.crash
+*.ips
+
+# Swift and Clang compilation output
+*.o
+*.a
+*.dylib
+*.d
+*.pcm
+*.gch
+*.hmap
+*.swiftmodule
+*.swiftdoc
+*.swiftsourceinfo
+*.swiftdeps
+*.swiftdeps~
+*.swiftinterface
+*.abi.json
+*.dia
+*.bc
+*.profraw
+*.profdata
 
 # SwiftPM and Xcode
 .build/
 .swiftpm/
 DerivedData/
+*.xcbuilddata/
+ModuleCache.noindex/
 xcuserdata/
 *.xcuserstate
 com.apple.DeveloperTools/

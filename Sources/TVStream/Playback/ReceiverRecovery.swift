@@ -32,6 +32,7 @@ extension PlayerStore {
             }
             guard alive(ticket), phase == .reconnecting else { return }
             _ = invalidate()
+            RuntimeLog.shared.record("tv.reconnect.timeout")
             waitForDevice(L10n.text("The connection to the TV was lost. Select a TV to continue."))
         }
         recovery = Task {
@@ -48,13 +49,10 @@ extension PlayerStore {
                     guard alive(ticket) else { return }
                 }
                 do {
-                    // DHCP can give a different TV the same control URL. SSDP has
-                    // already read the description; verify a cached address directly.
-                    let described: RendererDevice
-                    if let discoveredTarget { described = discoveredTarget }
-                    else { described = try await UPnP.device(at: target.location) }
+                    let described = try await UPnP.device(at: (discoveredTarget ?? target).location)
                     try checked(ticket)
                     guard described.id == receiverID else {
+                        if device?.location == described.location { device = nil }
                         throw PlaybackError(L10n.text("A different TV is responding at the previous address."))
                     }
                     target = described
@@ -125,11 +123,13 @@ extension PlayerStore {
                                 self.recordReceiverClock(check, for: film)
                                 if check.state == "PAUSED_PLAYBACK" { desiredPlaying = false }
                                 if check.state == "PLAYING" { desiredPlaying = true }
+                                try await self.verifyTarget(target, ticket: ticket)
                                 try await UPnP.stop(target)
                                 try self.checked(ticket)
                             }
                             let previousURL = film.url
                             film.update(device: target, url: url, server: replacement)
+                            try await self.verifyTarget(target, ticket: ticket)
                             try await UPnP.load(target, url: url, title: active.title, mime: film.mimeType, duration: film.windowDuration, byteCount: film.byteCount, timeSeek: replacement.supportsTimeSeek)
                             try self.checked(ticket)
                             film.didReplaceResource(at: previousURL)
@@ -142,7 +142,7 @@ extension PlayerStore {
                                 return
                             }
                             _ = self.invalidate()
-                            self.waitForDevice(Self.failureMessage(error, fallback: L10n.text("Couldn’t reconnect to the TV.")))
+                            self.waitForDevice(Self.failureMessage(error, fallback: L10n.text("Couldn’t reconnect to the TV."), event: "tv.reconnect"))
                         }
                     }
                     return

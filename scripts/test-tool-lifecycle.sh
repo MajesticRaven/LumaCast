@@ -8,6 +8,7 @@ app="$scratch/ToolLifecycleChecks.app"
 media="$root/Sources/TVStream/Media"
 binary="$app/Contents/MacOS/ToolLifecycleChecks"
 swiftc -swift-version 5 -D LUMACAST_MEDIA_TEST -module-cache-path "${CLANG_MODULE_CACHE_PATH:-${TMPDIR:-/tmp}/lumacast-swift-cache}" \
+    "$root/Sources/TVStream/Diagnostics"/*.swift \
     "$root/Sources/TVStream/Localization/InterfaceLanguage.swift" \
     "$media"/*.swift "$root/Tests/Integration/ToolLifecycleChecks.swift" -o "$binary"
 mkdir "$scratch/tmp"

@@ -4,11 +4,21 @@ LumaCast streams local movies from a Mac to a TV over UPnP/DLNA. It targets the 
 
 ## Build and run
 
-1. Install Xcode and FFmpeg. To install FFmpeg with Homebrew, run `brew install ffmpeg`.
-2. Open `LumaCast.xcodeproj`, select the **LumaCast** scheme, and set the destination to **My Mac**. Press **⌘R** to build and run, or **⌘B** to build. On the first build, a script prepares the media libraries from your FFmpeg installation and saves them in `.build/MediaTools`.
+1. Install Xcode. If you need a new media payload, run `brew install ffmpeg`.
+2. Open `LumaCast.xcodeproj`, select the **LumaCast** scheme, and set the destination to **My Mac**. Press **⌘R** to build and run, or **⌘B** to build.
 3. If prompted, grant LumaCast access to the local network. The Mac and TV need to be on the same network and able to reach each other.
 
 To build from the terminal, run `scripts/build-app.sh`. The script builds the same Xcode scheme in the Release configuration and places the verified app at `dist/LumaCast.app`. Open it from Finder.
+
+By default, the build looks for media tools in this order.
+
+1. An explicit `LUMACAST_MEDIA_PAYLOAD` directory with `Tools`, `Frameworks` and `ThirdParty`.
+2. `Vendor/MediaTools` in the project.
+3. `Prebuilt/LumaCast.app` in the project.
+4. `/Applications/LumaCast.app`.
+5. A complete `.build/MediaTools` cache, created from the local Homebrew tools if missing.
+
+To deliberately override these choices and refresh the cache from Homebrew, run `LUMACAST_REFRESH_MEDIA_TOOLS=1 scripts/build-app.sh`. The script stages and checks both tools before swapping the cache. To refresh just the cache, run `python3 scripts/prepare-media-tools.py --refresh .build/MediaTools`. To select that cache on later builds, use `LUMACAST_MEDIA_PAYLOAD="$PWD/.build/MediaTools" scripts/build-app.sh`. The build report and Settings show the selected source, actual versions and architectures. Settings also shows the Git revision, working tree state and source fingerprint. Builds without Git retain the fingerprint.
 
 Open settings with the gear next to the TV button at the top of the window, **LumaCast → Settings…**, or **⌘,**. The appearance options are **Dark** (default), **Light**, and **System**. Changes take effect immediately and persist across launches. **Application** shows the LumaCast version and build number.
 
@@ -32,6 +42,12 @@ Use the sliders button labeled **Folder settings** above the list to choose audi
 
 To create a manual collection, choose **New Folder…**. Use **Location in LumaCast** to set its parent folder. To move an episode that is already in the library, choose **Move to Folder** from the row's context menu. To remove a manual collection, choose **Remove from Library…**. For a folder on your Mac, choose **Unlink Folder…**. Both actions keep the videos on disk and remove that folder's watch history from LumaCast. After an update, the former queue is available as **Main queue**.
 
+## Saving and recovery
+
+A warning stays visible if the library cannot be saved. Check free space and permissions, then use **Retry**. On quit, **Stay** keeps the library open for edits. **Quit Without Saving** leaves unsaved edits behind. A newer library format in either copy blocks writes. If a damaged list has no readable rows, check the video count and linked folders before choosing **Use Backup**. Keep copies of both files before attempting manual recovery.
+
+Missing manual videos have a **Locate File…** action. If an import skips files, check the reported names and reasons, then repeat the import after fixing access. Existing files in the destination are skipped. A failed track scan names the file and offers **Retry**.
+
 ## Playback
 
 - To import existing videos once, choose **+ → Add videos to queue…** (**⌘O**). In a manual folder, the command is **Add videos to folder…**. The picker accepts files and folders in the same selection. When you open a known episode from Finder, LumaCast opens its library entry and saved position. You can also drag a video or folder into the window to import an episode or a season once. Episodes imported from a folder are sorted by number. To move a row, drag it by its handle. On a trackpad, swipe left with two fingers to remove a row or right to move it. The same actions are available from the row's context menu and the **Queue** menu. Removing a video from the queue keeps the original file on disk.
@@ -43,6 +59,8 @@ To create a manual collection, choose **New Folder…**. Use **Location in LumaC
 - To hear a line again, use **Back 10 seconds** next to Play or press **⌥←**. If seeking with the remote moved playback back by more than one minute, the **Return to …** button below the timeline takes you back to the previous position.
 - By default, LumaCast keeps the Mac and its display awake while the app is open. In settings, choose **Only while streaming** to keep the Mac awake while preparing and playing a video and allow it to sleep during a pause. **Match macOS** always follows the system sleep settings. You can lock your Mac manually in any mode.
 - File details show the resolution and original color format. LumaCast identifies WEB-DL 2160p from the actual streams. The TV switches to the supported picture mode automatically. Use the TV's own information screen to confirm the mode.
+
+When preparation stops advancing, choose **Keep Waiting** or **Cancel preparation**. Temporary writes keep a 256 MiB reserve. A frozen TV clock with no video transfer for 20 seconds offers a restart. Pausing the TV suppresses this check.
 
 ## Picture and sound
 
@@ -66,6 +84,14 @@ After stopping or switching, LumaCast can keep one prepared episode of up to 6 G
 
 The verification build is signed locally. Xcode produces its own local build from the source project.
 
+## Local error log
+
+In Finder press **⇧⌘G**, enter `~/Library/Logs/LumaCast/` and open `errors.log`. To see the latest 30 entries in Terminal, run `tail -n 30 ~/Library/Logs/LumaCast/errors.log`.
+
+The main app writes a session marker with its version and build at launch. Look for `ERROR` around the time of a problem. The timestamps use UTC. Each entry identifies the operation, source file and line, and a numeric code when available. For example, `playback.start code=714` means the TV rejected the video format. When reporting an issue, include the nearby lines and what you were doing.
+
+The log stays on your Mac. It omits media names, file paths, TV addresses, command output and raw error messages. It covers handled errors in playback, TV communication, media processing, streaming and the library. It is not a crash report. At 256 KiB the log rolls over, keeping the newest complete entries from the last half. Quit LumaCast before deleting the file to clear its history.
+
 ## Project architecture
 
 The [architecture and verification notes](Docs/Architecture.md) describe the window, library, TV session, and media processing, including which tasks stay active during playback and how much resource use was reduced.
@@ -87,6 +113,7 @@ scripts/test-localization.sh
 scripts/test-queue.sh
 scripts/test-folder-browser.sh
 scripts/test-series-directory.sh
+python3 -B -m unittest -v Tests.Integration.test_logging
 ```
 
 `scripts/test-http.sh --require-network` also requires an available TCP port on the loopback interface. The command and recovery tests use a software receiver. `Tests/Integration/Fixtures` contains short synthetic HDR10+ and Dolby Vision clips and the code that generates them. To test a physical TV manually, play an HDR clip and compare the picture mode shown on the TV with the mode used for an SDR clip. To diagnose seeking with the remote, open Console on macOS and find LumaCast events in the `media-http` category. The events show whether the TV requested a time-based seek and whether the request included a byte range. For supported MPEG-TS files, the server finds keyframes on demand. Other containers support byte-range requests.

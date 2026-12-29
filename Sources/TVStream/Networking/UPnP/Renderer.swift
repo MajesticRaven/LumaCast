@@ -42,6 +42,20 @@ enum RendererError: LocalizedError {
 
     case connection(URLError)
 
+    var isCancellation: Bool {
+        if case .connection(let error) = self { return error.code == .cancelled }
+        return false
+    }
+
+    var diagnosticCode: Int? {
+        switch self {
+        case .soap(let code, _), .seekUnavailable(let code), .http(let code): return code
+        case .network(let code): return Int(code)
+        case .connection(let error): return error.errorCode
+        case .invalid: return nil
+        }
+    }
+
     var errorDescription: String? {
         switch self {
         case .invalid(let text):

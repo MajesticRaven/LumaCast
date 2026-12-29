@@ -4,6 +4,47 @@ import UniformTypeIdentifiers
 // Select the SwiftUI property wrapper explicitly across SDK versions.
 typealias ViewState<Value> = SwiftUI.State<Value>
 
+private struct ImportNotices: View {
+    @ObservedObject var store: PlayerStore
+
+    var body: some View {
+        if store.importReport != nil || !store.partialListings.isEmpty {
+            ViewThatFits(in: .vertical) {
+                notices.fixedSize(horizontal: false, vertical: true)
+                ScrollView { notices }
+            }
+            .frame(maxHeight: 120)
+            .fixedSize(horizontal: false, vertical: true)
+            .background(Color(nsColor: .windowBackgroundColor))
+            Divider()
+        }
+    }
+
+    private var notices: some View {
+        VStack(spacing: 8) {
+            if let report = store.importReport {
+                HStack {
+                    Text(report.text).textSelection(.enabled)
+                    Spacer()
+                    Button(L10n.text("Dismiss")) { store.importReport = nil }
+                }
+            }
+            if !store.partialListings.isEmpty {
+                ForEach(store.folders) { folder in
+                    if let listing = store.partialListings[folder.id] {
+                        HStack {
+                            Text(listing.text(for: folder.name)).textSelection(.enabled)
+                            Spacer()
+                            Button(L10n.text("Retry")) { store.refreshLinkedFolder(folder.id) }
+                        }
+                    }
+                }
+            }
+        }
+        .padding(10)
+    }
+}
+
 struct PlayerWindow: View {
     let store: PlayerStore
     @ViewState private var devicePicker = false
@@ -41,6 +82,14 @@ struct PlayerWindow: View {
     }
 
     var body: some View {
+        VStack(spacing: 0) {
+            ImportNotices(store: store)
+            player
+        }
+        .frame(minWidth: 855, minHeight: 510)
+    }
+
+    private var player: some View {
         NavigationSplitView(columnVisibility: columns) {
             FolderSidebar(store: store) { folderEditor = FolderEditorRequest(mode: $0, folder: $1) }
                 .navigationSplitViewColumnWidth(min: 164, ideal: 204, max: 340)
@@ -85,7 +134,6 @@ struct PlayerWindow: View {
             }
         }
         .navigationSplitViewStyle(.balanced)
-        .frame(minWidth: 855, minHeight: 510)
         .onReceive(store.$libraryColumnVisibility) { savedColumns = $0 }
         .onReceive(store.$device) { receiverName = $0?.name }
         .onReceive(store.$requiresTakeover) { needsTakeover = $0 }

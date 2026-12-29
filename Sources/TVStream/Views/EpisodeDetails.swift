@@ -213,7 +213,15 @@ struct EpisodeDetails: View {
     @ViewBuilder private func fileInfo(_ item: QueueItem) -> some View {
         LabeledContent(L10n.text("File"), value: item.url.lastPathComponent)
             .lineLimit(2).truncationMode(.middle).textSelection(.enabled)
-        if let info = item.info {
+        if item.availability != .available {
+            Label(item.availability == .offline ? L10n.text("The volume is offline or inaccessible.") :
+                  L10n.text("The file is missing."), systemImage: "exclamationmark.triangle")
+            Button(L10n.text("Locate File…")) { pickFiles(store: store, replacing: item.id) }
+            Button(L10n.text("Retry")) { store.requestMetadata(for: item.id) }
+        } else if let failure = store.selectedProbeError, failure.id == item.id {
+            Label(failure.reason, systemImage: "exclamationmark.triangle")
+            Button(L10n.text("Retry")) { store.requestMetadata(for: item.id) }
+        } else if let info = item.info {
             if info.width > 0, info.height > 0 {
                 LabeledContent(L10n.text("Resolution"), value: "\(info.width) × \(info.height)")
             }

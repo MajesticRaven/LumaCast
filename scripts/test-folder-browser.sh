@@ -6,9 +6,12 @@ trap 'rm -rf "$scratch"' EXIT
 app="$scratch/FolderBrowserChecks.app"
 "$root/scripts/make-test-bundle.sh" "$app" FolderBrowserChecks --media-tools
 plutil -replace CFBundleIdentifier -string "local.lumacast.qa.FolderBrowserChecks.$(uuidgen)" "$app/Contents/Info.plist"
+plutil -insert CFBundleShortVersionString -string "Test" "$app/Contents/Info.plist"
+plutil -insert CFBundleVersion -string "35" "$app/Contents/Info.plist"
+python3 "$root/scripts/build-info.py" "$app" "QA bundle"
 binary="$app/Contents/MacOS/FolderBrowserChecks"
 src="$root/Sources/TVStream"
-sources=("$src"/Localization/*.swift "$src"/Library/{,Monitoring/}*.swift "$src"/Media/*.swift "$src"/Networking/{HTTP,UPnP}/*.swift
+sources=("$src"/{Diagnostics,Localization}/*.swift "$src"/Library/{,Monitoring/}*.swift "$src"/Media/*.swift "$src"/Networking/{HTTP,UPnP}/*.swift
     "$src"/Playback/*.swift "$src"/Views/*.swift "$src"/App/{AppAppearance,AppCommands,FileImport}.swift)
 swiftc -whole-module-optimization -swift-version 5 -module-cache-path "${CLANG_MODULE_CACHE_PATH:-${TMPDIR:-/tmp}/lumacast-swift-cache}" \
     "${sources[@]}" "$root/Tests/Integration/FolderBrowserChecks.swift" -o "$binary"

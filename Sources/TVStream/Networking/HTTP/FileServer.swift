@@ -14,7 +14,11 @@ struct FileServerError: LocalizedError {
 
 /// One publication exposes one read-only file on the interface used to reach the renderer.
 final class FileServer: @unchecked Sendable {
-    private let worker = HTTPWorker()
+    private let worker: HTTPWorker
+
+    init(transferClock: @escaping @Sendable () -> DispatchTime = { .now() }) {
+        worker = HTTPWorker(transferClock: transferClock)
+    }
 
     func publish(file: URL, mimeType: String, rendererHost: String, duration: TimeInterval? = nil) async throws -> URL {
         try Task.checkCancellation()
